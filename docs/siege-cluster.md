@@ -39,12 +39,14 @@
 
 ### Goals（AI）
 
+围城集群按加入顺序每 6 只编成一队（末队可以少于 6），每队随机选一名队长。只有队长运行目标决策、攻击/挖掘、回家与区块连通性寻路；队员只用 `MoveControl` 跟随队长，并读取队长当前目标，不运行路径规划或更新连通图。队长死亡后从该队幸存单位中随机补选，编队与队长 UUID 随集群存档。
+
 | Goal | 优先级 | 文件 | 作用 |
 |------|--------|------|------|
 | `SiegeDestroyBlockGoal` | 1 | `goal/SiegeDestroyBlockGoal.java` | 单位自选最近 PBS 块；代价寻路接近并敲；破后回 IDLE |
 | `SiegeAttackGoal` | 2 | `goal/SiegeAttackGoal.java` | 原版 `moveTo` 追打；目标无效或离开中心 7×7→IDLE。锁定仇恨不受 7×7 限制，直到绳长丢失 |
 | `SiegeIdleReturnGoal` | 3 | `goal/SiegeIdleReturnGoal.java` | IDLE 且不在 `getHomeChunk()`：导航回家；已在区内不抢游荡。地狱档家是恶魔格，其余是进攻格 |
-| `SiegeIdleDecideGoal` | 4 | `goal/SiegeIdleDecideGoal.java` | ASSAULT+IDLE 降频决策：首次 1/3、之后 1/30 找人，否则挖最近 PBS 块。地狱档每次都先找人 |
+| `SiegeIdleDecideGoal` | 4 | `goal/SiegeIdleDecideGoal.java` | ASSAULT+IDLE 降频决策：统一规则见下方「单位 IDLE 决策」。地狱档每次都先找人 |
 | `WaterAvoidingRandomStrollGoal` | 7 | 原版 | IDLE 游荡（DESTROY/ATTACK 更高优） |
 | `WildernessChaseGoal` | 2 | `goal/WildernessChaseGoal.java` | **野外集群专用**：追白名单目标；无人则让位给游荡。不破块、不进围城状态机 |
 
@@ -53,7 +55,7 @@
 破块接近（`SiegeDestroyBlockGoal` + `SiegeCostPathfinder` + `SiegeBreachExecutor`）：
 
 - 配置：`config/fortress-besieged-pathfinding.json`（启动时 `SiegePathCostConfig.load()`；缺失则写默认）
-- 集群行为：`config/fortress-besieged-behavior.json`（启动时 `SiegeClusterBehaviorConfig.load()`；缺失则写默认）。`healOnTargetLeaveZone` 默认 `false`：目标离开中心 7×7 时不回满血
+- 集群行为：`config/fortress-besieged-behavior.json`（启动时 `SiegeClusterBehaviorConfig.load()`；缺失则写默认）。`squadSize` 范围 1–32，默认 `1`（不组成小队、每只怪物独立决策）；大于 1 时每队随机选一只队长，队员跟随其目标。`healOnTargetLeaveZone` 默认 `false`。
 - 默认代价：空气走 **1**；硬度 `&lt; softHardnessMax(0.6)` **2**；其余可破 **3**；`placeCost=2`；负硬度不可走；可用 `blockOverrides`（如草方块/黑曜石）
 - 进盒（切比雪夫立方盒，非欧氏）：怪与 assigned 满足 `max(|dx|,|dz|) ≤ localBoxXz`(默认 16) 且 `|dy| ≤ localBoxY`(默认 16) → 约 33³
 - 盒内：代价 A*（WALK / BREAK / PLACE），搜索范围钳在局部盒内；`h = 曼哈顿(dx+dy+dz) × airCost`；`f` 平手取更大 `g`；`maxNodes` 仍为上限；成功则返回完整动作队列
@@ -80,7 +82,7 @@
 | `/siege sites [uuid]` | 预览领土中心 / 最近敌对边界候选 / **E≈n×0.25** / 本次 Bernoulli 抽中站点 |
 | `/siege poll` | 列出当前可选围城目标 UUID；标 `protected` / `siegeable` 与天数 |
 | `/siege unprotect` / `unprotect <player>` / `unprotect entity <uuid>` | 关闭该玩家（组织则看主人）的新玩家保护，`isTimeToBesiege=true` |
-| `/siege bloodmoon` / `start` / `stop` | 血月状态；`start` 强制开启直到 `stop` |
+| `/siege bloodmoon` / `start` / `stop` | 血月状态；`start` 开启这一轮，到 `23000` 结束；`stop` 立刻结束 |
 | `/siege recipes` | 列出刷怪配方（id、总数、带权单位 id） |
 | `/siege create [chunkRadius]` | **遗留调试**：收编附近自然 `MONSTER`（非正式生成路径） |
 | `/siege status` | 活跃集群数量 |
@@ -195,7 +197,7 @@ TODO（未实现）：加一个占领和边界的占比，来区分领土类型�
 - **玩家槽**（不是轮询目标一人一次）：本维每个可围城的在线玩家一个 `Slot`。同一组织多名成员在线时各自独立掷，每次开火仍走该组织的 `spawnRolled`（每 tick 每维预算仍为 1）。
 - **类型值班窗口**（主世界日晷，含 start、不含 end；地狱不走这张表）：路边 / 小股 / 一群 / 军团共用 **`11000–23000`**。自然调度只在窗口内入队；抽档按阶段权重，不再按时段拆档。阶段 json 里的 `spawn` 窗口**只提供 chance**，不再挡「能不能掷」。
 - **chance** 缺省：旅途 0.275、故土 0.308、困难 0.342、终末 0.375（窗内约 6 次/天时期望约 1.7→2.3 波）。下界 `netherSpawn` 默认整天，chance 为对应主世界阶段的 **2 倍**（0.55 / 0.616 / 0.684 / 0.75）。
-- **血月**：每个主世界日在值班窗第一次打开时掷 `START_CHANCE`（默认 0.125）；中则持续到 `23000`。血月期间自然围城**跳过**阶段 chance，到期必出一波（落点仍是站点 `p=0.25`）。升起/结束为全服血红色聊天（`#BB0A1E`），保留凋灵生成音；客户端对当前月亮贴图做红色滤镜（月相与材质包图集不变）。`/siege bloodmoon start` 强制开启直到 `stop`。状态在主世界 `fortress_besieged_blood_moon.dat`。
+- **血月**：每个主世界日在值班窗第一次打开时掷 `START_CHANCE`（默认 0.125）；中则持续到 `23000`。血月期间自然围城**跳过**阶段 chance，到期必出一波（落点仍是站点 `p=0.25`）。升起/结束为全服血红色聊天（`#BB0A1E`），保留凋灵生成音；客户端对当前月亮贴图做红色滤镜（月相与材质包图集不变）。`/siege bloodmoon start` 开启这一轮，同样持续到 `23000`（窗前执行则留到这次窗口结束）；`stop` 立刻结束。状态在主世界 `fortress_besieged_blood_moon.dat`。
 - **下界自然围城**：同样用值班窗 + 清零路边。命令 `/siege spawn` 在下界、且落在该阶段主世界窗口外时，仍做「已解锁阶段权重全选」。
 - **不预抽到期时刻**。规划/开火间隔 = **2000 tick**（全难度）。掷 miss、无领土、`spawnRolled` 失败都只等这个间隔，**没有**额外失败冷却。
 - 睡觉跳夜 / `/time set` 只要有值班档就会开始掷。
@@ -272,7 +274,7 @@ TODO（未实现）：加一个占领和边界的占比，来区分领土类型�
 
 玩家保护期是**服务器级**一份，存在主世界 `saves/<world>/data/fortress_besieged_player_protection.dat`（不要每维度各存，否则下界会再加一天或丢数据）。阶段解锁同样服务器级一份：`fortress_besieged_progression.dat`。无老档迁移。
 
-每个集群写入：UUID、维度、`state`、`anchorChunk` / `targetChunk`、模板 id/name/race/tier、单位（怪 UUID、mode、trackedBlock、chase ids、`firstTargetRollDone`）、FREE 用的 `attackTrackList` / `attackToUnits` / `globalPlayerMap`。**不**保存破块动作队列；加载后 DESTROY 单位按 trackedBlock 再规划。同文件根上另存 `pendingDiscard`（解散时未加载、待 `discard` 的单位 UUID）。
+每个集群写入：UUID、维度、`state`、`anchorChunk` / `targetChunk`、模板 id/name/race/tier、单位（怪 UUID、mode、trackedBlock、chase ids、`firstTargetRollDone`【已停用，仅存档兼容】、`miningDeadlineTick`）、FREE 用的 `attackTrackList` / `attackToUnits` / `globalPlayerMap`。**不**保存破块动作队列；加载后 DESTROY 单位按 trackedBlock 再规划。同文件根上另存 `pendingDiscard`（解散时未加载、待 `discard` 的单位 UUID）。
 
 **尚未写入存档**（已确认要补，当前关服会丢）：`siegeTargetId`；单位 `lockedAggro` / `returningHome` / 恢复用的 mode 与 trackedBlock。读档后胜利音可能找不到所属；锁定追击会掉成普通 IDLE。
 
@@ -286,13 +288,17 @@ TODO（未实现）：加一个占领和边界的占比，来区分领土类型�
 
 ### 单位 IDLE 决策（ASSAULT）
 
-- 首次：找人概率 **1/3**（`firstTargetRollDone=false` → 决策后置 true）
-- 之后：找人概率 **1/30**
-- **地狱档**：每次决策都先找人（不掷 1/3、1/30）
-- 未中或 AABB 无人 → 选该怪所在区块 3×3 内距该怪最近的 PBS 可破块 → DESTROY
-- 仍无块 → 保持 IDLE（游荡）
-- ATTACK/DESTROY 目标失效或挖完 → IDLE 再决策
-- 受击或地狱预警会 `beginLockedAggro`：打断当前工作，追出 7×7 直到绳长 128；丢失后非地狱立刻接回，地狱先回家回血
+统一规则（`SiegeTargetDecision.tryDecideFromIdle`）：
+
+1. 自身所在区块 3×3（`GUARD_NEAR_CHUNK_RADIUS`=1，9 区块）内有守卫（铁傀儡，或手持剑/斧的村民）→ 总是打最近那个（ATTACK，不同区块先 TRAVEL）。
+2. 附近没有守卫：集群追击中心 13×13（`SiegeCluster.FREE_CHASE_RADIUS`）内若有更远处守卫，就按距离衰减抽样一个作为目标（越远权重越低，`weight = 1/(1+(dist/16)^2)`，不再进行 80% 抽签）；没有可追击守卫时保持 IDLE，不会因为附近有可破块而自动进入 DESTROY。连续 30 秒找不到目标后进入 `RECOVERY_WANDER`，优先锁定搜索范围内最近的有效目标并用原版寻路靠近。
+3. 两者都没有 → 保持 IDLE（游荡）。
+4. ATTACK/DESTROY 目标失效、挖完、或限时到点 → IDLE 再决策。
+5. 受击或地狱预警会 `beginLockedAggro`：打断当前工作，追出 7×7 直到绳长 128；丢失后非地狱立刻接回，地狱先回家回血。
+
+**地狱档**：预警命中后直接 `beginLockedAggro`，不走上面的掷骰流程。
+
+**隔墙不挖的修复**：`SiegeAttackGoal` 近战追击若原版 `moveTo` 寻路一直走不近（贴墙站着，水平距离 ≤6 格且持续 `STUCK_TIMEOUT_TICKS`=20 tick 没有缩短距离），会用 `Level#clip` 做视线射线，找到挡路的那一格就地挖穿（挖法与 `SiegeDestroyBlockGoal` 共用 `SiegeMining`；只有玩家放置的块才 `notifyBlockRemoved` 通知 PBS），挖穿后继续原来的 ATTACK，不再永远贴墙对视。
 
 ### FREE 容量公式（仍用）
 

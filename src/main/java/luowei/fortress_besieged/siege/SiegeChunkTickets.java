@@ -14,19 +14,19 @@ import net.minecraft.world.level.ChunkPos;
 import luowei.fortress_besieged.FortressBesieged;
 
 /**
- * 会话内 7×7 实体 tick 区块票。不是 {@code /forceload} / {@link TicketType#FORCED}，
+	 * 会话内 13×13 实体 tick 区块票。不是 {@code /forceload} / {@link TicketType#FORCED}，
  * 不写入 {@code chunks.dat}；崩溃或漏卸也不会变成永久强加载。
  *
- * <p>1.21.5 {@code addTicketWithRadius} 的票等级为 {@code 33 - radius}
+	 * <p>1.21.5 {@code addTicketWithRadius} 的票等级为 {@code 33 - radius}
  *（{@code ChunkLevel.byStatus(FULL) - radius}）。实体 tick 要求等级 {@code <= 31}，
  * 且票会按切比雪夫距离 +1 扩散，因此实体 tick 半径 = {@code radius - 2}。
  * 要盖住中心 7×7（切比雪夫 3）须 {@code radius = 5}；外围会多一圈弱加载，可接受。
  */
 public final class SiegeChunkTickets {
-	/** 目标实体 tick 切比雪夫半径（7×7）。 */
-	public static final int ENTITY_TICK_CHEBYSHEV = 3;
+	/** 目标实体 tick 切比雪夫半径（13×13），必须覆盖自由追击搜索区。 */
+	public static final int ENTITY_TICK_CHEBYSHEV = 6;
 	/**
-	 * 交给 {@code addTicketWithRadius} 的半径：33 - 5 = 28，距离 3 处为 31（仍实体 tick）。
+	 * 交给 {@code addTicketWithRadius} 的半径：33 - 8 = 25，距离 6 处为 31（仍实体 tick）。
 	 */
 	public static final int TICKET_RADIUS = ENTITY_TICK_CHEBYSHEV + 2;
 
@@ -55,7 +55,7 @@ public final class SiegeChunkTickets {
 		if (next == 1) {
 			level.getChunkSource().addTicketWithRadius(TYPE, center, TICKET_RADIUS);
 			FortressBesieged.LOGGER.debug(
-					"[siege] add 7x7 ticket center={} radius={} (entity-tick chebyshev {})",
+					"[siege] add 13x13 ticket center={} radius={} (entity-tick chebyshev {})",
 					center,
 					TICKET_RADIUS,
 					ENTITY_TICK_CHEBYSHEV);
@@ -77,7 +77,7 @@ public final class SiegeChunkTickets {
 		if (current <= 1) {
 			map.remove(center);
 			level.getChunkSource().removeTicketWithRadius(TYPE, center, TICKET_RADIUS);
-			FortressBesieged.LOGGER.debug("[siege] remove 7x7 ticket center={}", center);
+			FortressBesieged.LOGGER.debug("[siege] remove 13x13 ticket center={}", center);
 		} else {
 			map.put(center, current - 1);
 		}

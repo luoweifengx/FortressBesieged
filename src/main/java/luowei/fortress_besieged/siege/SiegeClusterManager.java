@@ -20,7 +20,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.EnchantmentTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -34,18 +37,31 @@ import net.minecraft.world.phys.AABB;
 import luowei.fortress_besieged.FortressBesieged;
 import luowei.fortress_besieged.siege.SiegeClusterSavedData.ClusterSnapshot;
 import luowei.fortress_besieged.siege.goal.SiegeAiHelper;
+import luowei.fortress_besieged.siege.path.SiegeChunkConnectivityMap;
 import luowei.fortress_besieged.siege.spawn.SiegeClusterConfig;
 import luowei.fortress_besieged.siege.spawn.SiegeClusterTemplate;
 import luowei.fortress_besieged.siege.spawn.SiegeClusterTemplate.LootSpec;
+import luowei.fortress_besieged.siege.spawn.WildernessPackTracker;
+import luowei.fortress_besieged.siege.targeting.SiegeTargeting;
 
 /**
  * 集群管理器：创建、tick、受击路由、维度存档读写。
  */
 public final class SiegeClusterManager {
+	private static final double DAMAGE_AGGRO_RADIUS = 8.0D;
+	private static final double DAMAGE_AGGRO_RADIUS_SQ = DAMAGE_AGGRO_RADIUS * DAMAGE_AGGRO_RADIUS;
+	public static final double PLAYER_AGGRO_MAX_DISTANCE = 48.0D;
+	private static final double PLAYER_AGGRO_MAX_DISTANCE_SQ = PLAYER_AGGRO_MAX_DISTANCE * PLAYER_AGGRO_MAX_DISTANCE;
+	private static final long PLAYER_AGGRO_TIMEOUT_TICKS = 20L * 10L;
 	private static final Map<UUID, SiegeCluster> CLUSTERS = new HashMap<>();
 	private static final Map<UUID, UUID> MOB_TO_CLUSTER = new HashMap<>();
+	private static final Map<UUID, PlayerAggro> PLAYER_AGGRO = new HashMap<>();
 	private static final Map<ResourceKey<Level>, Set<UUID>> PENDING_DISCARD = new HashMap<>();
+	private static final Map<ResourceKey<Level>, SiegeChunkConnectivityMap> SHARED_CONNECTIVITY = new HashMap<>();
 	private static final Set<ResourceKey<Level>> LOADED_LEVELS = new HashSet<>();
+
+	private record PlayerAggro(UUID playerId, ResourceKey<Level> dimension, long lastAttackTick) {
+	}
 
 	private SiegeClusterManager() {
 	}
@@ -67,7 +83,7 @@ public final class SiegeClusterManager {
 		if (eligible.isEmpty()) {
 			return null;
 		}
-		SiegeCluster cluster = new SiegeCluster(level, anchorChunk, eligible);
+		SiegeCluster cluster = new SiegeCluster(level, anchorChunk, eligible, sharedConnectivity(level));
 		CLUSTERS.put(cluster.getId(), cluster);
 		syncSave(level);
 		return cluster;
@@ -103,15 +119,128 @@ public final class SiegeClusterManager {
 		MOB_TO_CLUSTER.remove(mobId);
 	}
 
+	public static void clearPlayerAggro(Mob mob) {
+		if (mob != null) {
+			PLAYER_AGGRO.remove(mob.getUUID());
+		}
+	}
+
 	public static SiegeCluster getClusterForMob(Mob mob) {
 		UUID clusterId = MOB_TO_CLUSTER.get(mob.getUUID());
 		return clusterId == null ? null : CLUSTERS.get(clusterId);
 	}
 
 	public static void onMobDamaged(Mob mob, Entity attacker) {
-		SiegeCluster cluster = getClusterForMob(mob);
-		if (cluster != null) {
-			cluster.onMobDamaged(mob, attacker);
+		if (mob == null || !(attacker instanceof LivingEntity living)
+				|| !living.isAlive() || living.level() != mob.level()
+				|| !(mob.level() instanceof ServerLevel level)
+				|| !SiegeTargeting.isValidAttackTarget(living)) {
+			return;
+		}
+		if (!(living instanceof Player player)) {
+			if (!SiegeAiHelper.prefersConstruction(mob)) {
+				return;
+			}
+			SiegeCluster cluster = getClusterForMob(mob);
+			SiegeUnitRecord candidateRecord = cluster == null ? null : cluster.getUnit(mob);
+			if (cluster == null || candidateRecord == null
+					|| candidateRecord.isChaseTargetSuppressed(living.getUUID(), level.getGameTime())) {
+				return;
+			}
+			cluster.onMobDamaged(mob, living);
+			candidateRecord.beginLockedAggro(living);
+			candidateRecord.armGuideRetaliation(living);
+			mob.setTarget(living);
+			return;
+		}
+		AABB searchBox = mob.getBoundingBox().inflate(DAMAGE_AGGRO_RADIUS);
+		List<Mob> nearbyMonsters = level.getEntitiesOfClass(
+				Mob.class,
+				searchBox,
+				candidate -> candidate.isAlive()
+						&& candidate.getType().getCategory() == MobCategory.MONSTER
+						&& candidate.distanceToSqr(mob) <= DAMAGE_AGGRO_RADIUS_SQ);
+		for (Mob candidate : nearbyMonsters) {
+			SiegeCluster cluster = getClusterForMob(candidate);
+			SiegeUnitRecord candidateRecord = cluster == null ? null : cluster.getUnit(candidate);
+			if (candidate == mob
+					&& SiegeAiHelper.prefersConstruction(candidate)
+					&& candidateRecord != null
+					&& candidateRecord.isChaseTargetSuppressed(player.getUUID(), level.getGameTime())) {
+				clearPlayerAggro(candidate);
+				continue;
+			}
+			rememberPlayerAggro(candidate, player, level.getGameTime());
+			if (cluster != null) {
+				cluster.onMobDamaged(candidate, player);
+				if (candidateRecord != null) {
+					candidateRecord.beginLockedAggro(player);
+					if (candidate == mob && SiegeAiHelper.prefersConstruction(candidate)) {
+						candidateRecord.armGuideRetaliation(player);
+					}
+					candidate.setTarget(player);
+				}
+			} else {
+				WildernessPackTracker.onMobDamaged(candidate, player);
+				candidate.setTarget(player);
+			}
+		}
+	}
+
+	/** Marks a successful player attack so the ten-second no-attack timer is refreshed. */
+	public static void onMobAttack(Mob mob, Entity target) {
+		if (mob == null || !(target instanceof Player player) || !player.isAlive()
+				|| player.level() != mob.level() || !(mob.level() instanceof ServerLevel level)) {
+			return;
+		}
+		PlayerAggro aggro = PLAYER_AGGRO.get(mob.getUUID());
+		if (aggro == null || !aggro.playerId().equals(player.getUUID())) {
+			return;
+		}
+		PLAYER_AGGRO.put(
+				mob.getUUID(),
+				new PlayerAggro(player.getUUID(), level.dimension(), level.getGameTime()));
+	}
+
+	private static void rememberPlayerAggro(Mob mob, Player player, long gameTime) {
+		PLAYER_AGGRO.put(
+				mob.getUUID(),
+				new PlayerAggro(player.getUUID(), player.level().dimension(), gameTime));
+	}
+
+	private static void expirePlayerAggro(ServerLevel level) {
+		long gameTime = level.getGameTime();
+		Iterator<Map.Entry<UUID, PlayerAggro>> it = PLAYER_AGGRO.entrySet().iterator();
+		while (it.hasNext()) {
+			Map.Entry<UUID, PlayerAggro> entry = it.next();
+			PlayerAggro aggro = entry.getValue();
+			if (aggro.dimension() != level.dimension()) {
+				continue;
+			}
+			Mob mob = level.getEntity(entry.getKey()) instanceof Mob loaded ? loaded : null;
+			if (mob == null || !mob.isAlive()) {
+				it.remove();
+				continue;
+			}
+			Player player = level.getPlayerByUUID(aggro.playerId());
+			boolean tooFar = player == null
+					|| mob.distanceToSqr(player) > PLAYER_AGGRO_MAX_DISTANCE_SQ;
+			boolean inactive = gameTime - aggro.lastAttackTick() >= PLAYER_AGGRO_TIMEOUT_TICKS;
+			if (!tooFar && !inactive) {
+				continue;
+			}
+			SiegeCluster cluster = getClusterForMob(mob);
+			if (cluster != null) {
+				cluster.onPlayerAggroExpired(mob);
+			}
+			WildernessPackTracker.clearForcedTarget(mob.getUUID());
+			mob.setTarget(null);
+			it.remove();
+			FortressBesieged.LOGGER.debug(
+					"[siege target] player aggro expired mob={} player={} reason={}",
+					mob.getUUID(),
+					aggro.playerId(),
+					tooFar ? "TOO_FAR" : "NO_ATTACK");
 		}
 	}
 
@@ -206,9 +335,9 @@ public final class SiegeClusterManager {
 		dropEnchantedBooks(mob, level, loot);
 	}
 
-	/** 数量与绿宝石相同，出现概率为绿宝石的 1/5，单独再掷一次。 */
+	/** 数量与绿宝石相同，出现概率为绿宝石的 1/20，单独再掷一次。 */
 	private static void dropEnchantedBooks(Mob mob, ServerLevel level, LootSpec loot) {
-		int count = rollLootCount(mob, loot, loot.chance() / 5.0D);
+		int count = rollLootCount(mob, loot, loot.chance() / 20.0D);
 		if (count <= 0) {
 			return;
 		}
@@ -288,6 +417,7 @@ public final class SiegeClusterManager {
 
 	public static void tickLevel(ServerLevel level) {
 		ensureLoaded(level);
+		expirePlayerAggro(level);
 		Iterator<Map.Entry<UUID, SiegeCluster>> it = CLUSTERS.entrySet().iterator();
 		boolean changed = false;
 		while (it.hasNext()) {
@@ -313,6 +443,22 @@ public final class SiegeClusterManager {
 
 	public static int clusterCount() {
 		return CLUSTERS.size();
+	}
+
+	/** Resets only the shared chunk connectivity knowledge in the given dimension. */
+	public static int resetConnectivity(ServerLevel level) {
+		if (level == null) {
+			return 0;
+		}
+		SiegeChunkConnectivityMap connectivity = sharedConnectivity(level);
+		int clearedEdges = connectivity.clear();
+		for (SiegeCluster cluster : CLUSTERS.values()) {
+			if (cluster.getLevel() == level && !cluster.isDisbanded()) {
+				cluster.clearConnectivityRouteCache();
+			}
+		}
+		syncSave(level);
+		return clearedEdges;
 	}
 
 	public static Collection<SiegeCluster> clusters() {
@@ -341,6 +487,13 @@ public final class SiegeClusterManager {
 			return;
 		}
 		SiegeClusterSavedData data = SiegeClusterSavedData.get(level);
+		List<SiegeChunkConnectivityMap.Snapshot> connectivitySnapshots = new ArrayList<>(data.chunkConnectivity());
+		if (connectivitySnapshots.isEmpty()) {
+			for (ClusterSnapshot snapshot : data.clusters()) {
+				connectivitySnapshots.addAll(snapshot.chunkConnectivity());
+			}
+		}
+		SHARED_CONNECTIVITY.put(level.dimension(), new SiegeChunkConnectivityMap(connectivitySnapshots));
 		restorePendingDiscard(level, data.pendingDiscard());
 		tryDiscardLoadedPending(level);
 		int restored = 0;
@@ -356,7 +509,7 @@ public final class SiegeClusterManager {
 						level.dimension().location());
 				continue;
 			}
-			SiegeCluster cluster = new SiegeCluster(level, snapshot);
+			SiegeCluster cluster = new SiegeCluster(level, snapshot, sharedConnectivity(level));
 			CLUSTERS.put(cluster.getId(), cluster);
 			for (UUID mobId : cluster.unitIds()) {
 				MOB_TO_CLUSTER.put(mobId, cluster.getId());
@@ -378,7 +531,7 @@ public final class SiegeClusterManager {
 	 */
 	public static void unloadLevel(ServerLevel level) {
 		// 内存里还有集群或待清理 UUID 才写档；二次 unload 不得用空表覆盖已保存快照。
-		if (hasClusterIn(level) || hasPendingDiscard(level)) {
+		if (hasClusterIn(level) || hasPendingDiscard(level) || SHARED_CONNECTIVITY.containsKey(level.dimension())) {
 			syncSave(level);
 		}
 		Iterator<Map.Entry<UUID, SiegeCluster>> it = CLUSTERS.entrySet().iterator();
@@ -387,12 +540,14 @@ public final class SiegeClusterManager {
 			if (cluster.getLevel() != level) {
 				continue;
 			}
+			cluster.closeAssaultLog("level_unload");
 			cluster.dropTickets();
 			UUID clusterId = cluster.getId();
 			MOB_TO_CLUSTER.entrySet().removeIf(e -> clusterId.equals(e.getValue()));
 			it.remove();
 		}
 		PENDING_DISCARD.remove(level.dimension());
+		SHARED_CONNECTIVITY.remove(level.dimension());
 		SiegeChunkTickets.releaseAll(level);
 		LOADED_LEVELS.remove(level.dimension());
 	}
@@ -410,7 +565,11 @@ public final class SiegeClusterManager {
 		}
 		Set<UUID> pending = PENDING_DISCARD.get(level.dimension());
 		List<UUID> pendingList = pending == null || pending.isEmpty() ? List.of() : List.copyOf(pending);
-		SiegeClusterSavedData.get(level).replace(snaps, pendingList);
+		SiegeChunkConnectivityMap connectivity = SHARED_CONNECTIVITY.get(level.dimension());
+		List<SiegeChunkConnectivityMap.Snapshot> connectivitySnapshots = connectivity == null
+				? List.of()
+				: connectivity.snapshots();
+		SiegeClusterSavedData.get(level).replace(snaps, pendingList, connectivitySnapshots);
 	}
 
 	public static void clearAll() {
@@ -418,6 +577,7 @@ public final class SiegeClusterManager {
 		CLUSTERS.clear();
 		MOB_TO_CLUSTER.clear();
 		PENDING_DISCARD.clear();
+		SHARED_CONNECTIVITY.clear();
 		LOADED_LEVELS.clear();
 	}
 
@@ -425,6 +585,10 @@ public final class SiegeClusterManager {
 		if (!LOADED_LEVELS.contains(level.dimension())) {
 			loadLevel(level);
 		}
+	}
+
+	private static SiegeChunkConnectivityMap sharedConnectivity(ServerLevel level) {
+		return SHARED_CONNECTIVITY.computeIfAbsent(level.dimension(), key -> new SiegeChunkConnectivityMap());
 	}
 
 	private static boolean hasClusterIn(ServerLevel level) {

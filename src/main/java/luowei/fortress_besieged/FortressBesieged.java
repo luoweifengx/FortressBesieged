@@ -13,6 +13,7 @@ import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.player.Player;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -70,7 +71,11 @@ public class FortressBesieged implements ModInitializer {
 		ServerLivingEntityEvents.AFTER_DAMAGE.register((entity, source, baseDamageTaken, damageTaken, blocked) -> {
 			if (entity instanceof Mob mob) {
 				SiegeClusterManager.onMobDamaged(mob, source.getEntity());
-				WildernessPackTracker.onMobDamaged(mob, source.getEntity());
+			}
+			if (entity instanceof Player player && damageTaken > 0.0F) {
+				SiegeClusterManager.onMobAttack(
+						source.getEntity() instanceof Mob mob ? mob : null,
+						player);
 			}
 		});
 

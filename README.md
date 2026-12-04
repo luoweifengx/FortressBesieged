@@ -39,7 +39,8 @@ Fabric 模组：围城集群对 [PBS](https://github.com/luoweifengx/PlayerBlock
 /siege spawn self         # 对当前玩家领土生成（带装备，初始 ASSAULT）
 /siege spawn              # 按比例抽样多个目标（命令即时波次）
 /siege status
-/siege bloodmoon          # 查看；start / stop 强制开关
+/siege connectivity [radius]  # debug：导出离玩家最近集群的区块连通性地图到存档目录文本文件
+/siege bloodmoon          # 查看；start 开启这一轮（到 23000），stop 立刻结束
 /siege disband
 ```
 

@@ -16,6 +16,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.Level;
 
+import luowei.fortress_besieged.siege.SiegeClusterManager;
 import luowei.fortress_besieged.siege.goal.SiegeAiHelper;
 import luowei.fortress_besieged.siege.targeting.SiegeTargeting;
 
@@ -128,6 +129,8 @@ public final class WildernessPackTracker {
 			if (entity instanceof Mob mob) {
 				if (!mob.isAlive()) {
 					gone.add(mobId);
+				} else {
+					SiegeAiHelper.tickWaterMovement(mob);
 				}
 				continue;
 			}
@@ -194,7 +197,8 @@ public final class WildernessPackTracker {
 		}
 		Entity entity = level.getEntity(id);
 		if (entity instanceof LivingEntity living && living.isAlive() && SiegeTargeting.isValidAttackTarget(living)) {
-			if (mob.distanceToSqr(living) > HellSpawnConfig.AGGRO_LEASH_BLOCKS * HellSpawnConfig.AGGRO_LEASH_BLOCKS) {
+			if (mob.distanceToSqr(living) > SiegeClusterManager.PLAYER_AGGRO_MAX_DISTANCE
+					* SiegeClusterManager.PLAYER_AGGRO_MAX_DISTANCE) {
 				FORCED_TARGET.remove(mob.getUUID());
 				return null;
 			}

@@ -28,6 +28,7 @@ public final class BloodMoonSavedData extends SavedData {
 			DataFixTypes.SAVED_DATA_COMMAND_STORAGE);
 
 	private boolean active;
+	/** Legacy latch from older saves. Cleared on tick and by start/stop; it no longer keeps the moon up. */
 	private boolean forced;
 	private long lastRollDayIndex;
 

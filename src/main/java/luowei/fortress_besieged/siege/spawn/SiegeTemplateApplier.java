@@ -11,6 +11,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.ItemTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -93,17 +94,32 @@ public final class SiegeTemplateApplier {
 		StatsSpec stats = species == null ? template.stats() : species.mergedStats(template.stats());
 		applyStats(mob, stats, random);
 		if (skipsEquipment(mob)) {
+			applyConstructionGuideHealth(mob);
 			return;
 		}
 		boolean easter = template.easterEggChance() > 0.0D && random.nextDouble() < template.easterEggChance();
 		if (easter && !template.easterEggSlots().isEmpty()) {
 			equipFixed(level, mob, template, template.easterEggSlots(), random);
+			applyConstructionGuideHealth(mob);
 			return;
 		}
 		rollAndEquipSlots(level, mob, template, random);
 		if (mob instanceof Pillager && template.bannerChance() > 0.0D && random.nextDouble() < template.bannerChance()) {
 			equipBanner(level, mob);
 		}
+		applyConstructionGuideHealth(mob);
+	}
+
+	private static void applyConstructionGuideHealth(Mob mob) {
+		if (!mob.getMainHandItem().is(ItemTags.PICKAXES)) {
+			return;
+		}
+		AttributeInstance maxHealth = mob.getAttribute(Attributes.MAX_HEALTH);
+		if (maxHealth == null) {
+			return;
+		}
+		maxHealth.setBaseValue(maxHealth.getBaseValue() * 2.0D);
+		mob.setHealth(mob.getMaxHealth());
 	}
 
 	private static void applyStats(Mob mob, StatsSpec stats, Random random) {

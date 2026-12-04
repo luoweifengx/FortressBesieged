@@ -2,6 +2,7 @@ package luowei.fortress_besieged.siege;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -14,17 +15,23 @@ import java.util.UUID;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 
 import luowei.fortress_besieged.FortressBesieged;
 import luowei.fortress_besieged.siege.SiegeClusterSavedData.ClusterSnapshot;
 import luowei.fortress_besieged.siege.SiegeClusterSavedData.UnitSnapshot;
 import luowei.fortress_besieged.siege.goal.SiegeAiHelper;
 import luowei.fortress_besieged.siege.goal.SiegeTargetDecision;
+import luowei.fortress_besieged.siege.path.SiegeChunkConnectivityMap;
+import luowei.fortress_besieged.siege.path.SiegeCostPathfinder;
+import luowei.fortress_besieged.siege.path.SiegeRouteCache;
+import luowei.fortress_besieged.siege.path.SiegeTerritoryConnectivityPrecomputer;
 import luowei.fortress_besieged.siege.pbs.PbsTerritoryAdapter;
 import luowei.fortress_besieged.siege.spawn.HellSpawnConfig;
 import luowei.fortress_besieged.siege.spawn.SiegeProgression;
@@ -36,16 +43,27 @@ import luowei.player_block_status.lib.chunk.ChunkState;
  * 单个围城集群：确定进攻区块、存活 tick、解散；ASSAULT 下任务由单位自行决策。
  */
 public final class SiegeCluster {
-	public static final int FREE_CHASE_RADIUS = 3; // 7×7 Chebyshev
+	/** 追击/预警半径：以前是 3（7×7），打完外围后就找不到更深处的守卫/目标，改成 6（13×13）让单位能推进得更深。 */
+	public static final int FREE_CHASE_RADIUS = 6; // 13×13 Chebyshev
 	public static final int FREE_SCAN_RADIUS = 1;  // 3×3 Chebyshev
-	/** FREE→ASSEMBLE：锚点周围切比雪夫搜索最近 OCCUPIED/BORDER 的半径。 */
-	public static final int ASSEMBLE_SEARCH_RADIUS = 10;
+	/** FREE→ASSEMBLE：锚点周围切比雪夫搜索最近 OCCUPIED/BORDER 的半径。跟着 {@link #FREE_CHASE_RADIUS} 一起放宽。 */
+	public static final int ASSEMBLE_SEARCH_RADIUS = 16;
 	/** 读档后：未进世界的单位 UUID 不按死亡 prune；超时仍未出现则视为离线期间已死。 */
 	private static final int LOAD_GRACE_TICKS = 400;
+	private static final int CONSTRUCTION_GUIDE_CHECK_TICKS = 20 * 10;
+		private static final int PLACEMENT_YIELD_TICKS = 20;
+	private static final double CROWD_AVOIDANCE_RADIUS = 2.25D;
+	private static final double CROWD_AVOIDANCE_MAX_OFFSET = 0.85D;
+	private static final int LONG_RANGE_EXPLORATION_MIN_DISTANCE = 4;
+	private static final int LONG_RANGE_EXPLORATION_MAX_DISTANCE = 8;
 
 	private final UUID id;
 	private final ServerLevel level;
 	private final Random random = new Random();
+	private final SiegeChunkConnectivityMap chunkConnectivity;
+	private final SiegeRouteCache routeCache = new SiegeRouteCache();
+	private SiegeTerritoryConnectivityPrecomputer.Task territoryConnectivityPrecompute;
+	private SiegeAssaultLog assaultLog;
 
 	private SiegeClusterState state = SiegeClusterState.ASSEMBLE;
 	private ChunkPos anchorChunk;
@@ -58,6 +76,14 @@ public final class SiegeCluster {
 
 	/** 怪物 UUID → 单位记录 */
 	private final Map<UUID, SiegeUnitRecord> units = new HashMap<>();
+	/** 上一轮观察到的实体区块，用于确认真实发生的跨区块移动。 */
+	private final Map<UUID, ChunkPos> observedUnitChunks = new HashMap<>();
+	/** 单位进入当前区块时的位置，用于无规划记录时补算实际 crossing cost。 */
+	private final Map<UUID, BlockPos> observedChunkStartPositions = new HashMap<>();
+	/** 由队长规划、等待任意队员实际通过的有向区块边。 */
+	private final Map<UUID, PendingCrossing> pendingCrossings = new HashMap<>();
+	/** 被施工放置点挡住的集群单位，短时暂停原有 Goal 让出位置。 */
+	private final Map<UUID, Long> placementYieldUntil = new HashMap<>();
 
 	/** FREE 阶段：攻击目标列表 + 目标→单位（ASSAULT 不再用配额分配表） */
 	private final List<UUID> attackTrackList = new ArrayList<>();
@@ -69,6 +95,8 @@ public final class SiegeCluster {
 	private final Map<UUID, List<UUID>> globalPlayerMap = new HashMap<>();
 
 	private int tickCounter;
+	private long routePlanBudgetTick = Long.MIN_VALUE;
+	private int routePlansThisTick;
 
 	private String templateId;
 	private String templateName;
@@ -77,25 +105,41 @@ public final class SiegeCluster {
 	/** Poll target (org or solo player) this cluster was spawned against. Not in SavedData yet. */
 	private UUID siegeTargetId;
 
-	public SiegeCluster(ServerLevel level, ChunkPos anchorChunk, List<Mob> mobs) {
+	public SiegeCluster(
+			ServerLevel level,
+			ChunkPos anchorChunk,
+			List<Mob> mobs,
+			SiegeChunkConnectivityMap sharedConnectivity
+	) {
 		this.id = UUID.randomUUID();
 		this.level = level;
+		this.chunkConnectivity = sharedConnectivity;
 		this.anchorChunk = anchorChunk;
+		List<Mob> eligible = new ArrayList<>();
 		for (Mob mob : mobs) {
 			if (mob == null || !mob.isAlive()) {
 				continue;
 			}
 			units.put(mob.getUUID(), new SiegeUnitRecord(mob.getUUID()));
 			seenInWorld.add(mob.getUUID());
+			eligible.add(mob);
+		}
+		assignInitialSquads(eligible);
+		for (Mob mob : eligible) {
 			SiegeAiHelper.install(mob, this);
 		}
 		updateTickets();
 	}
 
 	/** 从世界存档恢复；Goal 等实体进世界后再 {@link #onUnitEntityLoaded}。 */
-	SiegeCluster(ServerLevel level, ClusterSnapshot snapshot) {
+	SiegeCluster(
+			ServerLevel level,
+			ClusterSnapshot snapshot,
+			SiegeChunkConnectivityMap sharedConnectivity
+	) {
 		this.id = snapshot.id();
 		this.level = level;
+		this.chunkConnectivity = sharedConnectivity;
 		this.state = snapshot.state();
 		this.anchorChunk = snapshot.anchorChunk();
 		this.targetChunk = snapshot.targetChunk().orElse(null);
@@ -107,9 +151,13 @@ public final class SiegeCluster {
 		for (UnitSnapshot unit : snapshot.units()) {
 			units.put(unit.mobId(), unit.toRecord());
 		}
+		assignConfiguredSquads();
 		attackTrackList.addAll(snapshot.attackTrackList());
 		putUuidListMap(attackToUnits, snapshot.attackToUnits());
 		putUuidListMap(globalPlayerMap, snapshot.globalPlayerMap());
+		if (state == SiegeClusterState.ASSAULT && SiegeClusterBehaviorConfig.get().assaultLogEnabled) {
+			assaultLog = SiegeAssaultLog.open(this, "load_resume");
+		}
 		updateTickets();
 	}
 
@@ -131,6 +179,49 @@ public final class SiegeCluster {
 
 	public ChunkPos getAnchorChunk() {
 		return anchorChunk;
+	}
+
+	public SiegeChunkConnectivityMap getChunkConnectivity() {
+		return chunkConnectivity;
+	}
+
+	public SiegeRouteCache getRouteCache() {
+		return routeCache;
+	}
+
+	/** Drops route plans that were derived from the old shared chunk map. */
+	public void clearConnectivityRouteCache() {
+		routeCache.clear();
+		pendingCrossings.clear();
+		for (SiegeUnitRecord record : units.values()) {
+			if (record.getMode() == SiegeUnitMode.TRAVEL) {
+				record.clearChunkRoute();
+			}
+		}
+	}
+
+	public boolean shouldPlanRouteNow(UUID unitId, long gameTime, int spreadTicks) {
+		if (unitId == null || spreadTicks <= 1) {
+			return true;
+		}
+		long slot = unitId.getMostSignificantBits()
+				^ Long.rotateLeft(unitId.getLeastSignificantBits(), 17);
+		return Math.floorMod(gameTime + slot, (long) spreadTicks) == 0L;
+	}
+
+	public boolean tryClaimRoutePlan(UUID unitId, long gameTime, int spreadTicks) {
+		if (!shouldPlanRouteNow(unitId, gameTime, spreadTicks)) {
+			return false;
+		}
+		if (routePlanBudgetTick != gameTime) {
+			routePlanBudgetTick = gameTime;
+			routePlansThisTick = 0;
+		}
+		if (routePlansThisTick >= 1) {
+			return false;
+		}
+		routePlansThisTick++;
+		return true;
 	}
 
 	public boolean isDisbanded() {
@@ -205,6 +296,153 @@ public final class SiegeCluster {
 		return units.get(mobId);
 	}
 
+	public boolean isSquadLeader(Mob mob) {
+		SiegeUnitRecord record = getUnit(mob);
+		return record != null && mob.getUUID().equals(record.getSquadLeaderId());
+	}
+
+	public Mob getSquadLeader(Mob mob) {
+		SiegeUnitRecord record = getUnit(mob);
+		if (record == null || record.getSquadLeaderId() == null) {
+			return null;
+		}
+		return resolveMob(record.getSquadLeaderId());
+	}
+
+	/** Applies a small horizontal offset when a unit is too close to another cluster unit. */
+	public Vec3 separateMovementTarget(Mob mob, Vec3 desired) {
+		if (mob == null || desired == null) {
+			return desired;
+		}
+		double pushX = 0.0D;
+		double pushZ = 0.0D;
+		double radiusSquared = CROWD_AVOIDANCE_RADIUS * CROWD_AVOIDANCE_RADIUS;
+		for (UUID mobId : units.keySet()) {
+			Mob other = resolveMob(mobId);
+			if (other == null || other == mob || !other.isAlive()
+					|| Math.abs(other.getY() - mob.getY()) > 1.5D) {
+				continue;
+			}
+			double deltaX = mob.getX() - other.getX();
+			double deltaZ = mob.getZ() - other.getZ();
+			double distanceSquared = deltaX * deltaX + deltaZ * deltaZ;
+			if (distanceSquared >= radiusSquared) {
+				continue;
+			}
+			double distance = Math.sqrt(distanceSquared);
+			if (distance < 0.01D) {
+				long hash = mob.getUUID().getMostSignificantBits()
+						^ mob.getUUID().getLeastSignificantBits();
+				double angle = Math.floorMod(hash, 3600L) * (Math.PI * 2.0D / 3600.0D);
+				deltaX = Math.cos(angle);
+				deltaZ = Math.sin(angle);
+				distance = 1.0D;
+			}
+			double weight = (CROWD_AVOIDANCE_RADIUS - Math.sqrt(distanceSquared))
+					/ CROWD_AVOIDANCE_RADIUS;
+			pushX += deltaX / distance * weight;
+			pushZ += deltaZ / distance * weight;
+		}
+		double pushLength = Math.sqrt(pushX * pushX + pushZ * pushZ);
+		if (pushLength < 0.01D) {
+			return desired;
+		}
+		double offset = Math.min(CROWD_AVOIDANCE_MAX_OFFSET, pushLength * 0.55D);
+		return new Vec3(
+				desired.x + pushX / pushLength * offset,
+				desired.y,
+				desired.z + pushZ / pushLength * offset);
+	}
+
+	public SiegeUnitRecord getSquadLeaderRecord(SiegeUnitRecord record) {
+		return record == null || record.getSquadLeaderId() == null
+				? null
+				: units.get(record.getSquadLeaderId());
+	}
+
+	private void assignInitialSquads(List<Mob> mobs) {
+		int squadSize = SiegeClusterBehaviorConfig.get().squadSize;
+		for (int start = 0; start < mobs.size(); start += squadSize) {
+			int end = Math.min(mobs.size(), start + squadSize);
+			int leaderIndex = start + random.nextInt(end - start);
+			UUID leaderId = mobs.get(leaderIndex).getUUID();
+			int nextSlot = 1;
+			for (int index = start; index < end; index++) {
+				SiegeUnitRecord record = units.get(mobs.get(index).getUUID());
+				record.setSquadLeaderId(leaderId);
+				record.setSquadSlot(index == leaderIndex ? 0 : nextSlot++);
+			}
+		}
+	}
+
+	public void reassignSquadsFromConfig() {
+		List<SiegeUnitRecord> records = new ArrayList<>(units.values());
+		if (records.isEmpty()) {
+			return;
+		}
+		int squadSize = SiegeClusterBehaviorConfig.get().squadSize;
+		if (squadSize <= 1) {
+			for (SiegeUnitRecord record : records) {
+				record.returnToIdle();
+				record.setSquadLeaderId(record.getMobId());
+				record.setSquadSlot(0);
+			}
+			return;
+		}
+		for (int start = 0; start < records.size(); start += squadSize) {
+			int end = Math.min(records.size(), start + squadSize);
+			int leaderIndex = start + random.nextInt(end - start);
+			UUID leaderId = records.get(leaderIndex).getMobId();
+			int nextSlot = 1;
+			for (int index = start; index < end; index++) {
+				SiegeUnitRecord record = records.get(index);
+				record.returnToIdle();
+				record.setSquadLeaderId(leaderId);
+				record.setSquadSlot(index == leaderIndex ? 0 : nextSlot++);
+			}
+		}
+	}
+
+	private void assignConfiguredSquads() {
+		reassignSquadsFromConfig();
+	}
+
+	private void repairDeadSquadLeaders() {
+		Map<UUID, List<SiegeUnitRecord>> orphanedSquads = new HashMap<>();
+		for (SiegeUnitRecord record : units.values()) {
+			UUID leaderId = record.getSquadLeaderId();
+			if (leaderId == null || !units.containsKey(leaderId)) {
+				orphanedSquads.computeIfAbsent(leaderId, ignored -> new ArrayList<>()).add(record);
+			}
+		}
+		for (List<SiegeUnitRecord> squad : orphanedSquads.values()) {
+			if (squad.isEmpty()) {
+				continue;
+			}
+			SiegeUnitRecord newLeader = squad.get(random.nextInt(squad.size()));
+			int nextSlot = 1;
+			for (int slot = 0; slot < squad.size(); slot++) {
+				SiegeUnitRecord member = squad.get(slot);
+				member.setSquadLeaderId(newLeader.getMobId());
+				member.setSquadSlot(member == newLeader ? 0 : nextSlot++);
+				if (member != newLeader) {
+					member.returnToIdle();
+					Mob mob = resolveMob(member.getMobId());
+					if (mob != null) {
+						mob.setTarget(null);
+					}
+				}
+			}
+			newLeader.returnToIdle();
+			Mob leader = resolveMob(newLeader.getMobId());
+			if (leader != null) {
+				leader.setTarget(null);
+			}
+			FortressBesieged.LOGGER.info("[siege squad] reassigned leader={} members={}",
+					newLeader.getMobId(), squad.size());
+		}
+	}
+
 	/** 是否有单位正在追踪该方块（单位自选 DESTROY 目标）。 */
 	public boolean isTrackedBlock(BlockPos pos) {
 		return isTrackedBlockByOther(pos, null);
@@ -240,23 +478,79 @@ public final class SiegeCluster {
 		record.returnToIdle();
 	}
 
+	/**
+	 * Drops a repeatedly failing close target and sends the leader to a distant chunk
+	 * through the shared graph so unknown crossings can be measured from a new direction.
+	 */
+	public boolean requestRecoveryWander(Mob mob) {
+		if (disbanded || mob == null || state != SiegeClusterState.ASSAULT) {
+			return false;
+		}
+		SiegeUnitRecord record = units.get(mob.getUUID());
+		if (record == null || !isSquadLeader(mob)
+				|| record.hasLockedAggro() || record.isReturningHome()) {
+			return false;
+		}
+		record.enterRecoveryWander();
+		mob.setTarget(null);
+		mob.getNavigation().stop();
+		FortressBesieged.LOGGER.debug(
+				"[siege recovery] requested mob={} uuid={} reason=stuck",
+				mob.getType().getDescriptionId(),
+				mob.getUUID());
+		return true;
+	}
+
+	private static int chunkDistance(ChunkPos first, ChunkPos second) {
+		return Math.abs(first.x - second.x) + Math.abs(first.z - second.z);
+	}
+
 	public Map<UUID, List<UUID>> getGlobalPlayerMap() {
 		return globalPlayerMap;
 	}
 
-	public LivingEntity resolveChaseTarget(ServerLevel serverLevel, SiegeUnitRecord record) {
+	public enum ChaseTargetStatus {
+		NONE,
+		UNLOADED,
+		INVALID,
+		NOT_GUARD,
+		OUTSIDE_AGGRO_LEASH,
+		OUTSIDE_CHASE_ZONE,
+		VALID
+	}
+
+	public ChaseTargetStatus getChaseTargetStatus(ServerLevel serverLevel, SiegeUnitRecord record) {
 		if (record == null || record.getCurrentChaseId() == null) {
-			return null;
+			return ChaseTargetStatus.NONE;
 		}
 		Entity entity = serverLevel.getEntity(record.getCurrentChaseId());
-		if (!(entity instanceof LivingEntity living) || !living.isAlive()) {
-			return null;
+		if (entity == null) {
+			return ChaseTargetStatus.UNLOADED;
+		}
+		if (!(entity instanceof LivingEntity living) || !SiegeTargeting.isValidAttackTarget(living)) {
+			return ChaseTargetStatus.INVALID;
 		}
 		if (record.hasLockedAggro()) {
 			Mob mob = resolveMob(record.getMobId());
-			return isWithinAggroLeash(mob, living) ? living : null;
+			return isWithinAggroLeash(mob, living)
+					? ChaseTargetStatus.VALID
+					: ChaseTargetStatus.OUTSIDE_AGGRO_LEASH;
 		}
-		if (isInChaseZone(living)) {
+		if (state != SiegeClusterState.FREE && !SiegeTargeting.isGuard(living)) {
+			return ChaseTargetStatus.NOT_GUARD;
+		}
+		return isInChaseZone(living)
+				? ChaseTargetStatus.VALID
+				: ChaseTargetStatus.OUTSIDE_CHASE_ZONE;
+	}
+
+	public LivingEntity resolveChaseTarget(ServerLevel serverLevel, SiegeUnitRecord record) {
+		if (getChaseTargetStatus(serverLevel, record) != ChaseTargetStatus.VALID) {
+			return null;
+		}
+		Entity entity = serverLevel.getEntity(record.getCurrentChaseId());
+		if (entity instanceof LivingEntity living) {
+			record.rememberChaseTarget(living);
 			return living;
 		}
 		return null;
@@ -266,6 +560,11 @@ public final class SiegeCluster {
 	public boolean isWithinAggroLeash(Mob mob, LivingEntity target) {
 		if (target == null) {
 			return false;
+		}
+		if (target instanceof net.minecraft.world.entity.player.Player) {
+			return mob != null
+					&& mob.distanceToSqr(target) <= SiegeClusterManager.PLAYER_AGGRO_MAX_DISTANCE
+							* SiegeClusterManager.PLAYER_AGGRO_MAX_DISTANCE;
 		}
 		double max = HellSpawnConfig.AGGRO_LEASH_BLOCKS;
 		double maxSq = max * max;
@@ -281,13 +580,28 @@ public final class SiegeCluster {
 		return mob != null && mob.distanceToSqr(target) <= maxSq;
 	}
 
+	public void onPlayerAggroExpired(Mob mob) {
+		if (mob == null) {
+			return;
+		}
+		SiegeUnitRecord record = units.get(mob.getUUID());
+		if (record != null && record.hasLockedAggro()) {
+			onLockedAggroLost(mob);
+		}
+		SiegeUnitRecord leaderRecord = getSquadLeaderRecord(record);
+		Mob leader = getSquadLeader(mob);
+		if (leaderRecord != null && leader != null && leaderRecord.hasLockedAggro()) {
+			onLockedAggroLost(leader);
+		}
+	}
+
 	/** 追击中心：有进攻区块用 {@code targetChunk}，否则锚点。 */
 	public ChunkPos getChaseCenter() {
 		return targetChunk != null ? targetChunk : anchorChunk;
 	}
 
 	/**
-	 * 目标是否在追击中心的 7×7（切比雪夫 ≤ {@link #FREE_CHASE_RADIUS}）内。
+	 * 目标是否在追击中心的 13×13（切比雪夫 ≤ {@link #FREE_CHASE_RADIUS}）内。
 	 * 区外不追、不还手（锁定仇恨除外）。
 	 */
 	public boolean isInChaseZone(Entity entity) {
@@ -311,24 +625,194 @@ public final class SiegeCluster {
 		if (disbanded) {
 			return;
 		}
-		tickCounter++;
-		updateTickets();
-		tryBindLoadedUnits();
-		pruneDeadUnits();
-		int living = countLiving();
-		if (living == 0) {
-			disband("no_living");
-			return;
-		}
-		if (!isHell() && state != SiegeClusterState.ASSEMBLE && living <= 2) {
-			disband("living_le_2");
-			return;
-		}
+		try {
+			tickCounter++;
+			updateTickets();
+			tryBindLoadedUnits();
+			pruneDeadUnits();
+			maintainConstructionGuideRatio();
+			repairDeadSquadLeaders();
+			repairInvalidAttackAssignments();
+			reconcileIdleLeaderTargets();
+			tickIdleTargetWatchdog();
+			tickWaterMovement();
+			observeUnitCrossings();
+			tickTerritoryConnectivityPrecompute();
+			if (tickCounter % 10 == 0) {
+				updateDebugNames();
+			}
+			int living = countLiving();
+			if (living == 0) {
+				disband("no_living");
+				return;
+			}
+			if (!isHell() && state != SiegeClusterState.ASSEMBLE && living <= 2) {
+				disband("living_le_2");
+				return;
+			}
 
-		switch (state) {
-			case ASSEMBLE -> tickAssemble();
-			case ASSAULT -> tickAssault(living);
-			case FREE -> tickFree(living);
+			switch (state) {
+				case ASSEMBLE -> tickAssemble();
+				case ASSAULT -> tickAssault(living);
+				case FREE -> tickFree(living);
+			}
+		} finally {
+			if (assaultLog != null && !disbanded) {
+				assaultLog.recordTick(this);
+			}
+		}
+	}
+
+	private void tickWaterMovement() {
+		for (UUID mobId : units.keySet()) {
+			Mob mob = resolveMob(mobId);
+			if (mob != null) {
+				SiegeAiHelper.tickWaterMovement(mob);
+			}
+		}
+	}
+
+	private void maintainConstructionGuideRatio() {
+		if (tickCounter % CONSTRUCTION_GUIDE_CHECK_TICKS != 0) {
+			return;
+		}
+		int total = countLiving();
+		int required = total * 20 / 100;
+		if (required <= 0) {
+			return;
+		}
+		int pickaxeCount = 0;
+		List<Mob> shovels = new ArrayList<>();
+		List<Mob> axes = new ArrayList<>();
+		List<Mob> other = new ArrayList<>();
+		for (UUID mobId : units.keySet()) {
+			Mob mob = resolveMob(mobId);
+			if (mob == null || !mob.isAlive()) {
+				continue;
+			}
+			if (SiegeAiHelper.prefersConstruction(mob)) {
+				pickaxeCount++;
+			} else if (mob.getMainHandItem().is(ItemTags.SHOVELS)) {
+				shovels.add(mob);
+			} else if (mob.getMainHandItem().is(ItemTags.AXES)) {
+				axes.add(mob);
+			} else {
+				other.add(mob);
+			}
+		}
+		int needed = required - pickaxeCount;
+		if (needed <= 0) {
+			return;
+		}
+		int converted = promoteRandomGuides(shovels, needed);
+		converted += promoteRandomGuides(axes, needed - converted);
+		converted += promoteRandomGuides(other, needed - converted);
+		if (converted > 0) {
+			FortressBesieged.LOGGER.debug(
+					"[siege guides] cluster={} total={} pickaxes={} required={} converted={}",
+					id,
+					total,
+					pickaxeCount,
+					required,
+					converted);
+		}
+	}
+
+	private int promoteRandomGuides(List<Mob> candidates, int needed) {
+		if (needed <= 0 || candidates.isEmpty()) {
+			return 0;
+		}
+		Collections.shuffle(candidates, random);
+		int converted = 0;
+		for (Mob mob : candidates) {
+			if (converted >= needed) {
+				break;
+			}
+			if (SiegeAiHelper.promoteToConstructionGuide(mob)) {
+				converted++;
+			}
+		}
+		return converted;
+	}
+
+	private void repairInvalidAttackAssignments() {
+		if (tickCounter % 10 != 0) {
+			return;
+		}
+		for (SiegeUnitRecord record : units.values()) {
+			boolean attackAssignment = record.getMode() == SiegeUnitMode.ATTACK
+					|| (record.getMode() == SiegeUnitMode.TRAVEL
+							&& record.getTravelMode() == SiegeUnitMode.ATTACK);
+			if (!attackAssignment || record.hasLockedAggro()) {
+				continue;
+			}
+			ChaseTargetStatus status = getChaseTargetStatus(level, record);
+			if (status != ChaseTargetStatus.NOT_GUARD
+					&& status != ChaseTargetStatus.INVALID
+					&& status != ChaseTargetStatus.OUTSIDE_CHASE_ZONE) {
+				continue;
+			}
+			Mob mob = resolveMob(record.getMobId());
+			record.returnToIdle();
+			if (mob != null) {
+				mob.setTarget(null);
+			}
+			FortressBesieged.LOGGER.debug(
+					"[siege target] repaired stale attack mob={} reason={}",
+					record.getMobId(),
+					status);
+		}
+	}
+
+	private void tickIdleTargetWatchdog() {
+		if (tickCounter % 20 != 0
+				|| (state != SiegeClusterState.ASSAULT && state != SiegeClusterState.FREE)) {
+			return;
+		}
+		for (SiegeUnitRecord record : units.values()) {
+			if (record.getMode() != SiegeUnitMode.IDLE
+					|| record.isReturningHome()
+					|| record.hasLockedAggro()) {
+				continue;
+			}
+			Mob mob = resolveMob(record.getMobId());
+			if (mob == null || !isSquadLeader(mob)) {
+				continue;
+			}
+			SiegeTargetDecision.tryDecideFromIdle(mob, this);
+		}
+	}
+
+	private void reconcileIdleLeaderTargets() {
+		for (SiegeUnitRecord record : units.values()) {
+			if (record.getMode() != SiegeUnitMode.IDLE
+					|| record.hasLockedAggro()
+					|| record.isReturningHome()
+					|| record.isRecoveryWanderRequested()) {
+				continue;
+			}
+			Mob mob = resolveMob(record.getMobId());
+			if (mob == null || !isSquadLeader(mob)) {
+				continue;
+			}
+			LivingEntity target = mob.getTarget();
+			if (target == null || !SiegeTargeting.isValidAttackTarget(target)
+					|| !isInChaseZone(target)
+					|| state != SiegeClusterState.FREE && !SiegeTargeting.isGuard(target)) {
+				continue;
+			}
+			if (mob.chunkPosition().equals(target.chunkPosition())) {
+				record.assignAttack(target);
+				mob.setTarget(target);
+			} else {
+				record.assignTravelToAttack(target);
+				mob.setTarget(null);
+			}
+			FortressBesieged.LOGGER.debug(
+					"[siege target] reconciled idle mob={} target={} mode={}",
+					record.getMobId(),
+					target.getUUID(),
+					record.getMode());
 		}
 	}
 
@@ -362,7 +846,11 @@ public final class SiegeCluster {
 	private void enterAssault(String reason) {
 		SiegeClusterState from = state;
 		state = SiegeClusterState.ASSAULT;
+		if (assaultLog == null && SiegeClusterBehaviorConfig.get().assaultLogEnabled) {
+			assaultLog = SiegeAssaultLog.open(this, reason);
+		}
 		logState(from, "ASSAULT", reason);
+		startTerritoryConnectivityPrecompute();
 		int living = countLiving();
 		if (!isHell() && living <= 2) {
 			disband("living_le_2");
@@ -372,6 +860,28 @@ public final class SiegeCluster {
 		for (SiegeUnitRecord record : units.values()) {
 			record.returnToIdle();
 		}
+	}
+
+	private void startTerritoryConnectivityPrecompute() {
+		if (isHell() || siegeTargetId == null || targetChunk == null) {
+			territoryConnectivityPrecompute = null;
+			return;
+		}
+		territoryConnectivityPrecompute = SiegeTerritoryConnectivityPrecomputer.create(
+				level,
+				PbsTerritoryAdapter.getOwnedChunks(level, siegeTargetId),
+				PbsTerritoryAdapter.getTerritoryCenter(level, siegeTargetId).orElse(targetChunk));
+	}
+
+	private void tickTerritoryConnectivityPrecompute() {
+		if (state != SiegeClusterState.ASSAULT || territoryConnectivityPrecompute == null) {
+			return;
+		}
+		if (territoryConnectivityPrecompute.isFinished()) {
+			territoryConnectivityPrecompute = null;
+			return;
+		}
+		territoryConnectivityPrecompute.tick(chunkConnectivity, level.getGameTime());
 	}
 
 	private void tickAssault(int living) {
@@ -414,7 +924,7 @@ public final class SiegeCluster {
 		}
 		for (UUID mobId : units.keySet()) {
 			SiegeUnitRecord record = units.get(mobId);
-			if (record == null || record.hasLockedAggro()) {
+			if (record == null || !mobId.equals(record.getSquadLeaderId()) || record.hasLockedAggro()) {
 				continue;
 			}
 			record.beginLockedAggro(pick);
@@ -482,16 +992,24 @@ public final class SiegeCluster {
 		record.releaseLockedAggroAndResume();
 	}
 
-	/** 目标区块 3×3（含对角）无可破 PBS 块 → FREE。 */
+	/**
+	 * 目标区块 3×3（含对角）无可破 PBS 块，且追击圈 7×7 内也没有可攻击单位 → FREE。
+	 * 圈内还有玩家、村民、傀儡或玩家宠物时留在 ASSAULT，由单位闲置决策转 ATTACK。
+	 */
 	private void maybeTransitionToFreeWhenNoBlocks() {
-		if (!SiegeTargetDecision.hasAnyBreakable(level, targetChunk)) {
-			enterFree("no_breakable_blocks");
+		if (SiegeTargetDecision.hasAnyBreakable(level, targetChunk)) {
+			return;
 		}
+		if (!findFriendlyInChunkRadius(targetChunk, FREE_CHASE_RADIUS).isEmpty()) {
+			return;
+		}
+		enterFree("no_breakable_blocks");
 	}
 
 	private void enterFree(String reason) {
 		SiegeClusterState from = state;
 		state = SiegeClusterState.FREE;
+		territoryConnectivityPrecompute = null;
 		logState(from, "FREE", reason);
 		for (UUID mobId : units.keySet()) {
 			Mob mob = resolveMob(mobId);
@@ -504,6 +1022,7 @@ public final class SiegeCluster {
 			}
 		}
 		preassignFreeTargets();
+		closeAssaultLog(reason);
 	}
 
 	private void tickFree(int living) {
@@ -663,7 +1182,8 @@ public final class SiegeCluster {
 		if (living.level() != level) {
 			return;
 		}
-		SiegeUnitRecord record = units.get(mob.getUUID());
+		SiegeUnitRecord memberRecord = units.get(mob.getUUID());
+		SiegeUnitRecord record = getSquadLeaderRecord(memberRecord);
 		if (record == null) {
 			return;
 		}
@@ -671,8 +1191,8 @@ public final class SiegeCluster {
 		if (state == SiegeClusterState.FREE) {
 			globalPlayerMap.computeIfAbsent(living.getUUID(), k -> new ArrayList<>());
 			List<UUID> list = globalPlayerMap.get(living.getUUID());
-			if (!list.contains(mob.getUUID())) {
-				list.add(mob.getUUID());
+			if (!list.contains(record.getMobId())) {
+				list.add(record.getMobId());
 			}
 		}
 	}
@@ -685,6 +1205,8 @@ public final class SiegeCluster {
 			return;
 		}
 		BlockPos key = pos.immutable();
+		routeCache.clear();
+		chunkConnectivity.invalidateAround(new ChunkPos(key));
 		int rewritten = 0;
 		for (Map.Entry<UUID, SiegeUnitRecord> entry : units.entrySet()) {
 			if (entry.getValue().getMode() != SiegeUnitMode.DESTROY) {
@@ -703,6 +1225,14 @@ public final class SiegeCluster {
 		}
 	}
 
+	/** A placed traversal block can change the cheapest adjacent-chunk crossing. */
+	public void onRouteBlockPlaced(BlockPos pos) {
+		if (!disbanded && pos != null) {
+			routeCache.clear();
+			chunkConnectivity.invalidateAround(new ChunkPos(pos));
+		}
+	}
+
 	/**
 	 * 追踪块被挖掉：相关单位回 IDLE，由单位自行再掷骰（之后 1/30）。
 	 */
@@ -715,6 +1245,9 @@ public final class SiegeCluster {
 			SiegeUnitRecord record = entry.getValue();
 			if (key.equals(record.getTrackedBlock())) {
 				record.returnToIdle();
+				if (state == SiegeClusterState.ASSAULT) {
+					record.startExploring(level.getGameTime(), SiegeUnitRecord.EXPLORATION_LEASE_TICKS);
+				}
 			}
 		}
 		if (breaker != null) {
@@ -722,6 +1255,9 @@ public final class SiegeCluster {
 			if (breakerRecord != null && breakerRecord.getMode() == SiegeUnitMode.DESTROY
 					&& (breakerRecord.getTrackedBlock() == null || key.equals(breakerRecord.getTrackedBlock()))) {
 				breakerRecord.returnToIdle();
+				if (state == SiegeClusterState.ASSAULT) {
+					breakerRecord.startExploring(level.getGameTime(), SiegeUnitRecord.EXPLORATION_LEASE_TICKS);
+				}
 			}
 		}
 	}
@@ -793,6 +1329,7 @@ public final class SiegeCluster {
 
 	private void disband(String reason) {
 		SiegeClusterState from = state;
+		closeAssaultLog(reason);
 		SiegeSpawnMonitor.disbanded(this, from, reason, tickCounter, countLiving());
 		disbanded = true;
 		if ("no_living".equals(reason) || "living_le_2".equals(reason)) {
@@ -827,6 +1364,115 @@ public final class SiegeCluster {
 		for (List<UUID> list : globalPlayerMap.values()) {
 			list.remove(mobId);
 		}
+	}
+
+	/** Debug-only：把每个单位当前的 mode/目标画成头顶名字，见 {@link SiegeDebugOverlay}。 */
+	private void updateDebugNames() {
+		for (Map.Entry<UUID, SiegeUnitRecord> entry : units.entrySet()) {
+			Mob mob = resolveMob(entry.getKey());
+			if (mob != null) {
+				SiegeDebugOverlay.update(mob, entry.getValue(), this);
+			}
+		}
+	}
+
+	public void armPendingCrossing(
+			UUID plannerId,
+			ChunkPos from,
+			ChunkPos to,
+			double cost,
+			int threshold,
+			BlockPos entryPoint
+	) {
+		if (plannerId == null || from == null || to == null || !Double.isFinite(cost)) {
+			return;
+		}
+		pendingCrossings.put(plannerId, new PendingCrossing(from, to, cost, threshold, entryPoint));
+	}
+
+	public void clearPendingCrossing(UUID plannerId) {
+		if (plannerId != null) {
+			pendingCrossings.remove(plannerId);
+		}
+	}
+
+	private void observeUnitCrossings() {
+		observedUnitChunks.keySet().removeIf(mobId -> !units.containsKey(mobId));
+		for (UUID mobId : units.keySet()) {
+			Mob mob = resolveMob(mobId);
+			if (mob == null || !mob.isAlive() || mob.isRemoved()) {
+				observedUnitChunks.remove(mobId);
+				continue;
+			}
+			ChunkPos current = mob.chunkPosition();
+			BlockPos currentPosition = mob.blockPosition();
+			ChunkPos previous = observedUnitChunks.put(mobId, current);
+			BlockPos previousStart = observedChunkStartPositions.get(mobId);
+			if (previous == null) {
+				observedChunkStartPositions.put(mobId, currentPosition);
+				continue;
+			}
+			if (previous.equals(current)) {
+				continue;
+			}
+			if (Math.abs(previous.x - current.x) + Math.abs(previous.z - current.z) != 1) {
+				observedChunkStartPositions.put(mobId, currentPosition);
+				continue;
+			}
+			Map.Entry<UUID, PendingCrossing> confirmed = pendingCrossings.entrySet().stream()
+				.filter(entry -> entry.getValue().from().equals(previous)
+						&& entry.getValue().to().equals(current))
+				.findFirst()
+				.orElse(null);
+			PendingCrossing crossing = confirmed == null
+					? calculateObservedCrossing(previousStart, currentPosition)
+					: confirmed.getValue();
+			if (crossing == null) {
+				observedChunkStartPositions.put(mobId, currentPosition);
+				continue;
+			}
+			chunkConnectivity.recordCrossing(
+					previous,
+					current,
+					crossing.cost(),
+					level.getGameTime(),
+					crossing.threshold(),
+					crossing.entryPoint() == null ? currentPosition : crossing.entryPoint());
+			if (assaultLog != null) {
+				assaultLog.recordCrossing(
+						this,
+						mobId,
+						previous,
+						current,
+						crossing.cost(),
+						crossing.threshold(),
+						crossing.entryPoint() == null ? currentPosition : crossing.entryPoint(),
+						confirmed != null);
+			}
+			if (confirmed != null) {
+				pendingCrossings.remove(confirmed.getKey());
+			}
+			observedChunkStartPositions.put(mobId, currentPosition);
+			SiegeSpawnMonitor.debug(
+					"confirmed chunk crossing cluster={} planner={} from={} to={} cost={} planned={}",
+					id,
+					confirmed == null ? "observed" : confirmed.getKey(),
+					previous,
+					current,
+					crossing.cost(),
+					confirmed != null);
+		}
+	}
+
+	private PendingCrossing calculateObservedCrossing(BlockPos from, BlockPos to) {
+		if (from == null || to == null) {
+			return null;
+		}
+		SiegeCostPathfinder.Result result = SiegeCostPathfinder.findBetween(level, from, to);
+		return result == null || !Double.isFinite(result.cost)
+				? null
+				: new PendingCrossing(
+						from == null ? null : new ChunkPos(from), new ChunkPos(to), result.cost, 64, to);
 	}
 
 	private void pruneDeadUnits() {
@@ -893,6 +1539,9 @@ public final class SiegeCluster {
 		if (mobId == null || !units.containsKey(mobId)) {
 			return;
 		}
+		if (assaultLog != null) {
+			assaultLog.recordUnitRemoved(this, mobId, "death");
+		}
 		forgetUnit(mobId);
 		units.remove(mobId);
 	}
@@ -919,7 +1568,8 @@ public final class SiegeCluster {
 				unitSnaps,
 				List.copyOf(attackTrackList),
 				ClusterSnapshot.copyUuidListMap(attackToUnits),
-				ClusterSnapshot.copyUuidListMap(globalPlayerMap));
+				ClusterSnapshot.copyUuidListMap(globalPlayerMap),
+				List.of());
 	}
 
 	void updateTickets() {
@@ -954,6 +1604,9 @@ public final class SiegeCluster {
 		SiegeAiHelper.discardVanillaBackup(mobId);
 		SiegeClusterManager.unbindMobId(mobId);
 		seenInWorld.remove(mobId);
+		observedUnitChunks.remove(mobId);
+		observedChunkStartPositions.remove(mobId);
+		pendingCrossings.remove(mobId);
 	}
 
 	private static void putUuidListMap(Map<UUID, List<UUID>> dest, Map<UUID, List<UUID>> src) {
@@ -969,6 +1622,43 @@ public final class SiegeCluster {
 	private void logState(SiegeClusterState from, String to, String reason) {
 		SiegeSpawnMonitor.state(
 				id, from, to, reason, level, tickCounter, anchorChunk, targetChunk, countLiving());
+		if (assaultLog != null) {
+			assaultLog.recordState(this, from, to, reason);
+		}
+	}
+
+	void closeAssaultLog(String reason) {
+		if (assaultLog != null) {
+			assaultLog.finish(this, reason);
+			assaultLog = null;
+		}
+	}
+
+	void applyAssaultLogSetting(boolean enabled) {
+		if (!enabled) {
+			closeAssaultLog("disabled");
+			return;
+		}
+		if (state == SiegeClusterState.ASSAULT && assaultLog == null && !disbanded) {
+			assaultLog = SiegeAssaultLog.open(this, "enabled");
+		}
+	}
+
+	public void recordDecision(Mob mob, String choice, BlockPos destroyPos) {
+		if (assaultLog != null && mob != null) {
+			assaultLog.recordDecision(this, mob.getUUID(), choice, destroyPos);
+		}
+	}
+
+	int getTickCounterForDiagnostics() {
+		return tickCounter;
+	}
+
+	Mob resolveMobForDiagnostics(UUID mobId) {
+		return resolveMob(mobId);
+	}
+
+	private record PendingCrossing(ChunkPos from, ChunkPos to, double cost, int threshold, BlockPos entryPoint) {
 	}
 
 	private int countLiving() {
@@ -1008,7 +1698,7 @@ public final class SiegeCluster {
 		return Math.max(Math.abs(a.x - b.x), Math.abs(a.z - b.z));
 	}
 
-	private List<LivingEntity> findFriendlyInChunkRadius(ChunkPos center, int radius) {
+	public List<LivingEntity> findFriendlyInChunkRadius(ChunkPos center, int radius) {
 		if (center == null) {
 			return List.of();
 		}
@@ -1017,8 +1707,46 @@ public final class SiegeCluster {
 		int minZ = (center.z - radius) << 4;
 		int maxZ = ((center.z + radius) << 4) + 16;
 		AABB box = new AABB(minX, level.getMinY(), minZ, maxX, level.getMaxY() + 1, maxZ);
-		List<LivingEntity> found = level.getEntitiesOfClass(LivingEntity.class, box, SiegeTargeting::isValidAttackTarget);
+		List<LivingEntity> found = level.getEntitiesOfClass(
+				LivingEntity.class,
+				box,
+				SiegeTargeting::isValidAttackTarget);
 		found.removeIf(e -> chebyshevChunkDistance(center, e.chunkPosition()) > radius);
 		return found;
+	}
+
+	/** {@code center} 周围切比雪夫 {@code radius} 内的守卫（铁傀儡/雪傀儡/驯服狼/{@code defenders} 标签）。 */
+	public List<LivingEntity> findGuardsInChunkRadius(ChunkPos center, int radius) {
+		List<LivingEntity> found = findFriendlyInChunkRadius(center, radius);
+		found.removeIf(entity -> !SiegeTargeting.isGuard(entity));
+		return found;
+	}
+
+	public void markPlacementYield(Mob mob) {
+		if (disbanded || mob == null || !units.containsKey(mob.getUUID())) {
+			return;
+		}
+		placementYieldUntil.put(mob.getUUID(), level.getGameTime() + PLACEMENT_YIELD_TICKS);
+	}
+    
+	public boolean isPlacementYielding(Mob mob) {
+		if (mob == null) {
+			return false;
+		}
+		Long until = placementYieldUntil.get(mob.getUUID());
+		if (until == null) {
+			return false;
+		}
+		if (level.getGameTime() >= until) {
+			placementYieldUntil.remove(mob.getUUID());
+			return false;
+		}
+		return true;
+	}
+
+	public void clearPlacementYield(UUID mobId) {
+		if (mobId != null) {
+			placementYieldUntil.remove(mobId);
+		}
 	}
 }

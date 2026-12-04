@@ -23,11 +23,16 @@ public class SiegeIdleDecideGoal extends Goal {
 
 	@Override
 	public boolean canUse() {
-		if (cluster.isDisbanded() || cluster.getState() != SiegeClusterState.ASSAULT) {
+		if (cluster.isDisbanded()
+				|| cluster.isPlacementYielding(mob)
+				|| cluster.getState() != SiegeClusterState.ASSAULT
+				&& cluster.getState() != SiegeClusterState.FREE) {
 			return false;
 		}
 		SiegeUnitRecord record = cluster.getUnit(mob);
-		return record != null && record.getMode() == SiegeUnitMode.IDLE && !record.isReturningHome();
+		return record != null && cluster.isSquadLeader(mob)
+				&& record.getMode() == SiegeUnitMode.IDLE
+				&& !record.isReturningHome();
 	}
 
 	@Override

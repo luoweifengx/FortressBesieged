@@ -8,12 +8,14 @@ import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Mth;
+import net.minecraft.world.Difficulty;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.levelgen.Heightmap;
 
+import luowei.fortress_besieged.FortressBesieged;
 import luowei.fortress_besieged.siege.SiegeCluster;
 import luowei.fortress_besieged.siege.SiegeClusterManager;
 import luowei.fortress_besieged.siege.SiegeSounds;
@@ -25,7 +27,60 @@ import luowei.fortress_besieged.siege.spawn.SiegeClusterTemplate.SpeciesSpec;
  * with an initial assault target (nearest OCCUPIED/BORDER to the anchor).
  */
 public final class SiegeClusterSpawner {
+	public static final String SURFACE_TEMPLATE = "undead_host";
+	/** Horizontal ring around the caller, in blocks. Ignores PBS chunk state. */
+	private static final int SURFACE_RING_MIN = 16;
+	private static final int SURFACE_RING_MAX = 32;
+
 	private SiegeClusterSpawner() {
+	}
+
+	/**
+	 * One {@code undead_host}（一群亡灵）on the surface near {@code near}.
+	 * Does not require HOSTILE / OCCUPIED chunks.
+	 *
+	 * @return mobs spawned, or 0 when the attempt failed
+	 */
+	public static int spawnSurfaceGroup(ServerLevel level, BlockPos near, Random random) {
+		if (level == null || near == null || random == null || level.getDifficulty() == Difficulty.PEACEFUL) {
+			return 0;
+		}
+		SiegeClusterTemplate template = SiegeClusterConfig.siege().getTemplate(SURFACE_TEMPLATE).orElse(null);
+		if (template == null) {
+			return 0;
+		}
+		double angle = random.nextDouble() * (Math.PI * 2.0);
+		int distance = SURFACE_RING_MIN + random.nextInt(SURFACE_RING_MAX - SURFACE_RING_MIN + 1);
+		int x = near.getX() + (int) Math.round(Math.cos(angle) * distance);
+		int z = near.getZ() + (int) Math.round(Math.sin(angle) * distance);
+		ChunkPos site = new ChunkPos(BlockPos.containing(x, near.getY(), z));
+		List<Mob> mobs = spawnMobsInChunk(level, site, template, random);
+		if (mobs.isEmpty()) {
+			FortressBesieged.LOGGER.info(
+					"[siege] surface group skipped near={},{} site={} reason=no_mobs",
+					near.getX(),
+					near.getZ(),
+					site);
+			return 0;
+		}
+		SiegeCluster cluster = SiegeClusterManager.createCluster(level, site, mobs);
+		if (cluster == null) {
+			return 0;
+		}
+		cluster.setTemplateInfo(template.id(), template.name(), template.race(), template.tier());
+		cluster.startAssaultOn(site);
+		Mob sample = mobs.get(0);
+		FortressBesieged.LOGGER.info(
+				"[siege] surface group site={} pos={},{},{} near={},{} mobs={} template={}",
+				site,
+				sample.getBlockX(),
+				sample.getBlockY(),
+				sample.getBlockZ(),
+				near.getX(),
+				near.getZ(),
+				mobs.size(),
+				template.id());
+		return mobs.size();
 	}
 
 	public record SpawnResult(

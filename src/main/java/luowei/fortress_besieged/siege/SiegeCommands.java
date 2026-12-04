@@ -1,12 +1,14 @@
 package luowei.fortress_besieged.siege;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Random;
 import java.util.UUID;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 
 import net.minecraft.commands.CommandSourceStack;
@@ -23,7 +25,10 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.level.ChunkPos;
 
 import luowei.fortress_besieged.siege.pbs.PbsTerritoryAdapter;
+import luowei.fortress_besieged.siege.path.SiegeChunkConnectivityMap;
+import luowei.fortress_besieged.siege.path.SiegeCostPathfinder;
 import luowei.fortress_besieged.siege.structure.MedievalCastleBuilder;
+import luowei.fortress_besieged.siege.path.SiegeConnectivityDebugExporter;
 import luowei.fortress_besieged.siege.spawn.BloodMoon;
 import luowei.fortress_besieged.siege.spawn.UndeadInvasion;
 import luowei.fortress_besieged.siege.spawn.SiegeClusterConfig;
@@ -40,6 +45,7 @@ import luowei.player_block_status.lib.api.PlayerBlockStatusLib;
  * Debug commands.
  *
  * <pre>
+ * /siege surface                  — one undead_host on the surface near the executor, no chunk gate
  * /siege spawn [recipe]           — sample a proportion of poll targets, Bernoulli sites, spawn
  * /siege spawn entity &lt;uuid&gt; [recipe] — one org / solo-player UUID
  * /siege spawn self [recipe]      — executor player UUID
@@ -52,10 +58,17 @@ import luowei.player_block_status.lib.api.PlayerBlockStatusLib;
  * /siege unprotect &lt;player&gt;      — online player
  * /siege unprotect entity &lt;uuid&gt; — player or org UUID (org → owner)
  * /siege bloodmoon                 — status
- * /siege bloodmoon start|stop      — force on/off
+ * /siege bloodmoon start|stop      — start this duty window, or end now
  * /siege undead                    — nether undead-invasion status
  * /siege undead start|stop         — start at the player's nether chunk, or stop
  * /siege status
+ * /siege connectivity [radius]     — debug: export nearest cluster's chunk connectivity map to a file
+ * /siege connectivity reset        — clear the shared chunk connectivity map in this dimension
+ * /siege debug names [on|off]      — debug: show each unit's current mode/target as a head label
+ * /siege debug route [on|off]      — debug: show each unit's block waypoint and target chunk as a head label
+ * /siege debug path [on|off]       — debug: show path algorithm and current BREAK/PLACE/WALK blocks
+ * /siege debug chunkcost <fromX> <fromZ> <toX> <toZ> — query a directed chunk-edge cost
+ * /siege debug pointcost <fromX> <fromY> <fromZ> <toX> <toY> <toZ> — calculate block-path cost
  * /siege disband
  * </pre>
  * {@code recipe} 可为模板 id，或旧配方 {@code default}/{@code light}/{@code heavy}
@@ -64,6 +77,7 @@ import luowei.player_block_status.lib.api.PlayerBlockStatusLib;
 public final class SiegeCommands {
 	private static final SuggestionProvider<CommandSourceStack> RECIPE_SUGGESTIONS = (ctx, builder) ->
 			SharedSuggestionProvider.suggest(SiegeTemplateSelector.suggestionIds(), builder);
+	private static final int DEFAULT_CONNECTIVITY_RADIUS = 8;
 
 	private SiegeCommands() {
 	}
@@ -71,33 +85,15 @@ public final class SiegeCommands {
 	public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
 		dispatcher.register(Commands.literal("siege")
 				.requires(source -> source.hasPermission(2))
-				.then(Commands.literal("spawn")
-						.executes(ctx -> spawnWave(ctx.getSource(), SiegeTemplateSelector.LEGACY_DEFAULT))
-						.then(Commands.literal("self")
-								.executes(ctx -> spawnSelf(ctx.getSource(), SiegeTemplateSelector.LEGACY_DEFAULT))
-								.then(Commands.argument("recipe", StringArgumentType.word())
-										.suggests(RECIPE_SUGGESTIONS)
-										.executes(ctx -> spawnSelf(ctx.getSource(),
-												StringArgumentType.getString(ctx, "recipe")))))
-						.then(Commands.literal("entity")
-								.then(Commands.argument("target", UuidArgument.uuid())
-										.executes(ctx -> spawnFor(
-												ctx.getSource(),
-												UuidArgument.getUuid(ctx, "target"),
-												SiegeTemplateSelector.LEGACY_DEFAULT))
-										.then(Commands.argument("recipe", StringArgumentType.word())
-												.suggests(RECIPE_SUGGESTIONS)
-												.executes(ctx -> spawnFor(
-														ctx.getSource(),
-														UuidArgument.getUuid(ctx, "target"),
-														StringArgumentType.getString(ctx, "recipe"))))))
-						.then(Commands.argument("recipe", StringArgumentType.word())
-								.suggests(RECIPE_SUGGESTIONS)
-								.executes(ctx -> spawnWave(ctx.getSource(), StringArgumentType.getString(ctx, "recipe")))))
+				.then(Commands.literal("surface")
+						.executes(ctx -> spawnSurface(ctx.getSource())))
+				.then(spawnCommand())
 				.then(Commands.literal("sites")
 						.executes(ctx -> previewSites(ctx.getSource(), null))
 						.then(Commands.argument("target", UuidArgument.uuid())
-								.executes(ctx -> previewSites(ctx.getSource(), UuidArgument.getUuid(ctx, "target")))))
+								.executes(ctx -> previewSites(
+										ctx.getSource(),
+										UuidArgument.getUuid(ctx, "target")))))
 				.then(Commands.literal("poll")
 						.executes(ctx -> listPoll(ctx.getSource())))
 				.then(Commands.literal("recipes")
@@ -139,6 +135,44 @@ public final class SiegeCommands {
 								.executes(ctx -> undeadStatus(ctx.getSource()))))
 				.then(Commands.literal("status")
 						.executes(ctx -> listStatus(ctx.getSource())))
+				.then(Commands.literal("connectivity")
+						.executes(ctx -> exportConnectivity(ctx.getSource(), DEFAULT_CONNECTIVITY_RADIUS))
+						.then(Commands.literal("reset")
+								.executes(ctx -> resetConnectivity(ctx.getSource())))
+						.then(Commands.argument("radius", IntegerArgumentType.integer(1, 32))
+								.executes(ctx -> exportConnectivity(
+										ctx.getSource(),
+										IntegerArgumentType.getInteger(ctx, "radius")))))
+				.then(Commands.literal("squad")
+						.executes(ctx -> squadStatus(ctx.getSource()))
+						.then(Commands.literal("size")
+								.executes(ctx -> squadStatus(ctx.getSource()))
+								.then(Commands.argument("value", IntegerArgumentType.integer(1, 32))
+										.executes(ctx -> setSquadSize(
+												ctx.getSource(),
+												IntegerArgumentType.getInteger(ctx, "value"))))))
+				.then(Commands.literal("debug")
+						.then(Commands.literal("assault-log")
+								.executes(ctx -> assaultLogStatus(ctx.getSource()))
+								.then(Commands.literal("on")
+										.executes(ctx -> assaultLogSet(ctx.getSource(), true)))
+								.then(Commands.literal("off")
+										.executes(ctx -> assaultLogSet(ctx.getSource(), false))))
+						.then(Commands.literal("names")
+								.executes(ctx -> debugNamesStatus(ctx.getSource()))
+								.then(Commands.literal("on").executes(ctx -> debugNamesSet(ctx.getSource(), true)))
+								.then(Commands.literal("off").executes(ctx -> debugNamesSet(ctx.getSource(), false))))
+						.then(Commands.literal("route")
+								.executes(ctx -> debugRouteStatus(ctx.getSource()))
+								.then(Commands.literal("on").executes(ctx -> debugRouteSet(ctx.getSource(), true)))
+								.then(Commands.literal("off").executes(ctx -> debugRouteSet(ctx.getSource(), false))))
+						.then(Commands.literal("path")
+								.executes(ctx -> debugPathStatus(ctx.getSource()))
+								.then(Commands.literal("on").executes(ctx -> debugPathSet(ctx.getSource(), true)))
+								.then(Commands.literal("off").executes(ctx -> debugPathSet(ctx.getSource(), false))))
+						.then(debugChunkCostCommand())
+						.then(debugPointCostCommand())
+				)
 				.then(Commands.literal("disband")
 						.executes(ctx -> disbandAll(ctx.getSource()))));
 	}
@@ -155,6 +189,61 @@ public final class SiegeCommands {
 		source.sendSuccess(() -> Component.literal(
 				"Placed courtyard castle (" + placed + " blocks) facing " + facing.getName()), true);
 		return placed;
+	}
+
+	private static int spawnSurface(CommandSourceStack source) {
+		ServerPlayer player = source.getPlayer();
+		if (player == null) {
+			source.sendFailure(Component.literal("Player required"));
+			return 0;
+		}
+		ServerLevel level = source.getLevel();
+		int mobs = SiegeClusterSpawner.spawnSurfaceGroup(
+				level,
+				player.blockPosition(),
+				new Random(level.random.nextLong()));
+		if (mobs <= 0) {
+			source.sendFailure(Component.literal("Surface group failed (peaceful, or no standable ground)"));
+			return 0;
+		}
+		source.sendSuccess(() -> Component.literal("Spawned undead_host on the nearby surface (" + mobs + ")"), true);
+		return mobs;
+	}
+
+	private static LiteralArgumentBuilder<CommandSourceStack> spawnCommand() {
+		var command = Commands.literal("spawn")
+				.executes(ctx -> spawnWave(ctx.getSource(), null));
+		var recipe = Commands.argument("recipe", StringArgumentType.word())
+				.suggests(RECIPE_SUGGESTIONS)
+				.executes(ctx -> spawnWave(
+						ctx.getSource(),
+						StringArgumentType.getString(ctx, "recipe")));
+		var self = Commands.literal("self")
+				.executes(ctx -> spawnSelf(ctx.getSource(), null));
+		var selfRecipe = Commands.argument("recipe", StringArgumentType.word())
+				.suggests(RECIPE_SUGGESTIONS)
+				.executes(ctx -> spawnSelf(
+						ctx.getSource(),
+						StringArgumentType.getString(ctx, "recipe")));
+		self.then(selfRecipe);
+
+		var entity = Commands.literal("entity");
+		var target = Commands.argument("target", UuidArgument.uuid())
+				.executes(ctx -> spawnFor(
+						ctx.getSource(),
+						UuidArgument.getUuid(ctx, "target"),
+						null));
+		var entityRecipe = Commands.argument("recipe", StringArgumentType.word())
+				.suggests(RECIPE_SUGGESTIONS)
+				.executes(ctx -> spawnFor(
+						ctx.getSource(),
+						UuidArgument.getUuid(ctx, "target"),
+						StringArgumentType.getString(ctx, "recipe")));
+		target.then(entityRecipe);
+		entity.then(target);
+
+		command.then(recipe).then(self).then(entity);
+		return command;
 	}
 
 	/** Sample a proportional subset of the poll list (command waves only). */
@@ -352,7 +441,7 @@ public final class SiegeCommands {
 	private static int bloodMoonStart(CommandSourceStack source) {
 		boolean started = BloodMoon.start(source.getServer());
 		source.sendSuccess(() -> Component.literal(
-				started ? "Blood moon started (forced)" : "Blood moon already active (forced)"), true);
+				started ? "Blood moon started" : "Blood moon already active"), true);
 		return 1;
 	}
 
@@ -462,8 +551,245 @@ public final class SiegeCommands {
 		return before;
 	}
 
+	private static int resetConnectivity(CommandSourceStack source) {
+		int clearedEdges = SiegeClusterManager.resetConnectivity(source.getLevel());
+		source.sendSuccess(
+			() -> Component.literal(
+					"Reset chunk connectivity map in this dimension (cleared " + clearedEdges + " edges)"),
+			true);
+		return 1;
+	}
+
+	/** Debug：把离玩家最近的活跃集群的区块连通性地图导出到存档目录下的文本文件。 */
+	private static int squadStatus(CommandSourceStack source) {
+		int squdSize = SiegeClusterBehaviorConfig.get().squadSize;
+		source.sendSuccess(() -> Component.literal("Siege squad size: " + squdSize + " (1 = no squads)"), false);
+		return squdSize;
+	}
+
+	private static int setSquadSize(CommandSourceStack source, int value) {
+		if (value < 1 || value > 32) {
+			source.sendFailure(Component.literal("squad size must be in [1, 32]"));
+			return 0;
+		}
+		SiegeClusterBehaviorConfig.setSquadSize(value);
+		for (SiegeCluster cluster : SiegeClusterManager.clusters()) {
+			cluster.reassignSquadsFromConfig();
+		}
+		source.sendSuccess(() -> Component.literal("Siege squad size set to " + value + " and saved."), true);
+		return 1;
+	}
+
+	private static int exportConnectivity(CommandSourceStack source, int radius) {
+		ServerPlayer player = source.getPlayer();
+		if (player == null) {
+			source.sendFailure(Component.literal("Player required"));
+			return 0;
+		}
+		ServerLevel level = source.getLevel();
+		ChunkPos center = player.chunkPosition();
+		SiegeCluster nearest = nearestCluster(level, center);
+		if (nearest == null) {
+			source.sendFailure(Component.literal("No active siege cluster in this dimension"));
+			return 0;
+		}
+		SiegeCluster cluster = nearest;
+		var export = SiegeConnectivityDebugExporter.export(source.getServer(), level, cluster, center, radius);
+		if (export == null) {
+			source.sendFailure(Component.literal("Failed to write connectivity map (see server log)"));
+			return 0;
+		}
+		source.sendSuccess(() -> Component.literal(
+				"Connectivity map for cluster " + cluster.getId()
+						+ " center=" + formatChunk(center)
+						+ " radius=" + radius
+						+ " text=" + export.textFile()
+						+ " image=" + export.imageFile()), true);
+		return 1;
+	}
+
 	private static String formatChunk(ChunkPos chunk) {
 		return chunk == null ? "null" : (chunk.x + "," + chunk.z);
+	}
+
+	private static int debugNamesStatus(CommandSourceStack source) {
+		boolean on = SiegeDebugOverlay.isEnabled();
+		source.sendSuccess(() -> Component.literal("Siege debug names: " + (on ? "ON" : "OFF")), false);
+		return on ? 1 : 0;
+	}
+
+	private static int assaultLogStatus(CommandSourceStack source) {
+		boolean enabled = SiegeClusterBehaviorConfig.get().assaultLogEnabled;
+		source.sendSuccess(() -> Component.literal(
+				"Siege assault JSONL log: " + (enabled ? "ON" : "OFF")), false);
+		return enabled ? 1 : 0;
+	}
+
+	private static int assaultLogSet(CommandSourceStack source, boolean enabled) {
+		SiegeClusterBehaviorConfig.setAssaultLogEnabled(enabled);
+		for (SiegeCluster cluster : SiegeClusterManager.clusters()) {
+			cluster.applyAssaultLogSetting(enabled);
+		}
+		source.sendSuccess(() -> Component.literal(
+				"Siege assault JSONL log: " + (enabled ? "ON" : "OFF") + " (saved)"), true);
+		return 1;
+	}
+
+	private static int debugNamesSet(CommandSourceStack source, boolean enabled) {
+		SiegeDebugOverlay.setEnabled(enabled);
+		source.sendSuccess(() -> Component.literal("Siege debug names: " + (enabled ? "ON" : "OFF")), true);
+		return 1;
+	}
+
+	private static int debugRouteStatus(CommandSourceStack source) {
+		boolean enabled = SiegeDebugOverlay.isRouteEnabled();
+		source.sendSuccess(() -> Component.literal("Siege debug route: " + (enabled ? "ON" : "OFF")), false);
+		return enabled ? 1 : 0;
+	}
+
+	private static int debugRouteSet(CommandSourceStack source, boolean enabled) {
+		SiegeDebugOverlay.setRouteEnabled(enabled);
+		source.sendSuccess(() -> Component.literal("Siege debug route: " + (enabled ? "ON" : "OFF")), true);
+		return 1;
+	}
+
+	private static int debugPathStatus(CommandSourceStack source) {
+		boolean enabled = SiegeDebugOverlay.isPathEnabled();
+		source.sendSuccess(() -> Component.literal("Siege debug path: " + (enabled ? "ON" : "OFF")), false);
+		return enabled ? 1 : 0;
+	}
+
+	private static int debugPathSet(CommandSourceStack source, boolean enabled) {
+		SiegeDebugOverlay.setPathEnabled(enabled);
+		source.sendSuccess(() -> Component.literal("Siege debug path: " + (enabled ? "ON" : "OFF")), true);
+		return 1;
+	}
+
+	private static LiteralArgumentBuilder<CommandSourceStack> debugChunkCostCommand() {
+		var command = Commands.literal("chunkcost");
+		var fromX = Commands.argument("fromX", IntegerArgumentType.integer());
+		var fromZ = Commands.argument("fromZ", IntegerArgumentType.integer());
+		var toX = Commands.argument("toX", IntegerArgumentType.integer());
+		var toZ = Commands.argument("toZ", IntegerArgumentType.integer());
+		toZ.executes(ctx -> debugChunkCost(
+				ctx.getSource(),
+				IntegerArgumentType.getInteger(ctx, "fromX"),
+				IntegerArgumentType.getInteger(ctx, "fromZ"),
+				IntegerArgumentType.getInteger(ctx, "toX"),
+				IntegerArgumentType.getInteger(ctx, "toZ")));
+		toX.then(toZ);
+		fromZ.then(toX);
+		fromX.then(fromZ);
+		return command.then(fromX);
+	}
+
+	private static LiteralArgumentBuilder<CommandSourceStack> debugPointCostCommand() {
+		var command = Commands.literal("pointcost");
+		var fromX = Commands.argument("fromX", IntegerArgumentType.integer());
+		var fromY = Commands.argument("fromY", IntegerArgumentType.integer());
+		var fromZ = Commands.argument("fromZ", IntegerArgumentType.integer());
+		var toX = Commands.argument("toX", IntegerArgumentType.integer());
+		var toY = Commands.argument("toY", IntegerArgumentType.integer());
+		var toZ = Commands.argument("toZ", IntegerArgumentType.integer());
+		toZ.executes(ctx -> debugPointCost(
+				ctx.getSource(),
+				IntegerArgumentType.getInteger(ctx, "fromX"),
+				IntegerArgumentType.getInteger(ctx, "fromY"),
+				IntegerArgumentType.getInteger(ctx, "fromZ"),
+				IntegerArgumentType.getInteger(ctx, "toX"),
+				IntegerArgumentType.getInteger(ctx, "toY"),
+				IntegerArgumentType.getInteger(ctx, "toZ")));
+		toY.then(toZ);
+		toX.then(toY);
+		fromZ.then(toX);
+		fromY.then(fromZ);
+		fromX.then(fromY);
+		return command.then(fromX);
+	}
+
+	private static int debugChunkCost(
+			CommandSourceStack source,
+			int fromX,
+			int fromZ,
+			int toX,
+			int toZ
+	) {
+		ServerPlayer player = source.getPlayer();
+		if (player == null) {
+			source.sendFailure(Component.literal("Player required"));
+			return 0;
+		}
+		ServerLevel level = source.getLevel();
+		ChunkPos from = new ChunkPos(fromX, fromZ);
+		ChunkPos to = new ChunkPos(toX, toZ);
+		ChunkPos observer = player.chunkPosition();
+		SiegeCluster nearest = nearestCluster(level, observer);
+		if (nearest == null) {
+			source.sendFailure(Component.literal("No active siege cluster in this dimension"));
+			return 0;
+		}
+		SiegeChunkConnectivityMap.DebugEdge edge = nearest.getChunkConnectivity()
+				.captureDebugView(level.getGameTime(), 12000)
+				.getDebugEdge(from, to);
+		if (edge.status() == SiegeChunkConnectivityMap.DebugStatus.NON_ADJACENT) {
+			source.sendFailure(Component.literal("Chunks must be adjacent: " + formatChunk(from) + " -> " + formatChunk(to)));
+			return 0;
+		}
+		source.sendSuccess(() -> Component.literal(
+				"Chunk edge " + formatChunk(from) + " -> " + formatChunk(to)
+						+ " status=" + edge.status()
+						+ " score=" + edge.score()
+						+ " measuredCost=" + formatDebugDouble(edge.measuredCost())
+						+ " age=" + Math.max(0L, level.getGameTime() - edge.updatedAt())
+						+ " cluster=" + nearest.getId()), false);
+		return 1;
+	}
+
+	private static int debugPointCost(
+			CommandSourceStack source,
+			int fromX,
+			int fromY,
+			int fromZ,
+			int toX,
+			int toY,
+			int toZ
+	) {
+		ServerLevel level = source.getLevel();
+		BlockPos from = new BlockPos(fromX, fromY, fromZ);
+		BlockPos to = new BlockPos(toX, toY, toZ);
+		SiegeCostPathfinder.Result result = SiegeCostPathfinder.findBetween(level, from, to);
+		if (result == null) {
+			source.sendFailure(Component.literal("No block path from " + from.toShortString()
+					+ " to " + to.toShortString()));
+			return 0;
+		}
+		source.sendSuccess(() -> Component.literal(
+				"Point path " + from.toShortString() + " -> " + to.toShortString()
+						+ " cost=" + result.cost
+						+ " mode=" + result.mode
+						+ " expanded=" + result.expanded
+						+ " actions=" + result.actions.size()), false);
+		return 1;
+	}
+
+	private static SiegeCluster nearestCluster(ServerLevel level, ChunkPos center) {
+		SiegeCluster nearest = null;
+		int nearestDist = Integer.MAX_VALUE;
+		for (SiegeCluster candidate : SiegeClusterManager.clusters()) {
+			if (candidate.getLevel() != level) {
+				continue;
+			}
+			int dist = SiegeCluster.chebyshevChunkDistance(center, candidate.getChaseCenter());
+			if (dist < nearestDist) {
+				nearestDist = dist;
+				nearest = candidate;
+			}
+		}
+		return nearest;
+	}
+
+	private static String formatDebugDouble(double value) {
+		return Double.isFinite(value) ? String.format(Locale.ROOT, "%.2f", value) : "?";
 	}
 
 	private static String blockCenterHint(ChunkPos chunk) {

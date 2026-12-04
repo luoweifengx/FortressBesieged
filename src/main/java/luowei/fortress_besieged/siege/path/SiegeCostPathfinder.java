@@ -24,6 +24,22 @@ import luowei.fortress_besieged.siege.goal.SiegeApproachPlanner;
  * 终点为挖掘盒内（切比雪夫 mineReach）且非 assigned 本身的立足格。
  */
 public final class SiegeCostPathfinder {
+	private static final int HIGH_TARGET_RISE = 3;
+	private static final int UPWARD_PILLAR_PENALTY = 32;
+	private static final int UPWARD_DIG_PENALTY = 32;
+	private static final int CONSTRUCTION_VERTICAL_FALLBACK_PENALTY = 128;
+	private static final int VERTICAL_FALLBACK_LEVELS = 8;
+	private static final int PICKAXE_HORIZONTAL_SEARCH_RADIUS = 32;
+	private static final int PICKAXE_VERTICAL_SEARCH_RADIUS = 48;
+	private static final int PICKAXE_ENDPOINT_VERTICAL_MARGIN = 48;
+	private static final int PICKAXE_NODE_BUDGET_MULTIPLIER = 4;
+	private static final Direction[] VERTICAL_STAIR_DIRECTIONS = {
+			Direction.EAST,
+			Direction.SOUTH,
+			Direction.WEST,
+			Direction.NORTH
+	};
+
 	private SiegeCostPathfinder() {
 	}
 
@@ -88,29 +104,283 @@ public final class SiegeCostPathfinder {
 	 * 盒内代价 A*：搜索范围钳在 assigned 的局部盒内。
 	 */
 	public static Result findAstar(Mob mob, BlockPos assigned) {
+		return findAstar(mob, assigned, false);
+	}
+
+	public static Result findAstar(Mob mob, BlockPos assigned, boolean preferConstruction) {
 		if (mob == null || assigned == null || !(mob.level() instanceof Level level)) {
 			return null;
 		}
-		return findAstarFrom(level, mob.blockPosition(), assigned);
+		return findAstarFrom(level, mob.blockPosition(), assigned, 0, preferConstruction);
+	}
+
+	/**
+	 * 近距离移动使用覆盖起点和终点的完整 A*，避免起点刚好落在普通局部盒外时退化为窄前沿贪心。
+	 */
+	public static Result findNearby(Mob mob, BlockPos assigned, int margin) {
+		return findNearby(mob, assigned, margin, false);
+	}
+
+	/**
+	 * 近距离路线的可选施工偏好。施工偏好不会禁用涉水，只会让本次规划更愿意
+	 * 为受限地形支付 PLACE/BREAK 代价。
+	 */
+	public static Result findNearby(Mob mob, BlockPos assigned, int margin, boolean preferConstruction) {
+		if (mob == null || assigned == null || !(mob.level() instanceof Level level)) {
+			return null;
+		}
+		int searchMargin = preferConstruction
+				? Math.max(PICKAXE_ENDPOINT_VERTICAL_MARGIN, margin)
+				: Math.max(4, margin);
+		return findAstarFrom(level, mob.blockPosition(), assigned, searchMargin, preferConstruction);
+	}
+
+	/**
+	 * 近距离纯步行路线。不会生成 BREAK 或 PLACE，用来确认绕路确实不可行后再考虑破墙。
+	 */
+	public static Result findNearbyWalkOnly(Mob mob, BlockPos assigned, int margin) {
+		if (mob == null || assigned == null || !(mob.level() instanceof Level level)) {
+			return null;
+		}
+		return findAstarFrom(
+				level,
+				mob.blockPosition(),
+				assigned,
+				Math.max(4, margin),
+				false,
+				false);
+	}
+
+	/**
+	 * Last-resort route for non-guide units after ordinary navigation and chunk routing fail.
+	 * The vertical segment is allowed to build upward stairs or dig downward; the remaining
+	 * segment is deliberately walk-only so ordinary units do not enter normal construction
+	 * pathfinding on every route attempt.
+	 */
+	public static Result findVerticalFallback(Mob mob, BlockPos assigned) {
+		if (mob == null || assigned == null || !(mob.level() instanceof Level level)) {
+			return null;
+		}
+		BlockPos start = mob.blockPosition();
+		if (start.equals(assigned)) {
+			return null;
+		}
+		SiegePathCostConfig cfg = SiegePathCostConfig.get();
+		Result best = null;
+		for (int delta = -VERTICAL_FALLBACK_LEVELS; delta <= VERTICAL_FALLBACK_LEVELS; delta++) {
+			if (delta == 0) {
+				continue;
+			}
+			VerticalSegment vertical = buildVerticalSegment(level, start, assigned, delta, cfg);
+			if (vertical == null) {
+				continue;
+			}
+			Result horizontal = findGreedyThenAstar(level, vertical.end, assigned, false);
+			if (horizontal == null) {
+				continue;
+			}
+			List<BreachAction> actions = new ArrayList<>(
+					vertical.actions.size() + horizontal.actions.size());
+			actions.addAll(vertical.actions);
+			actions.addAll(horizontal.actions);
+			String mode = delta > 0 ? "vertical_up" : "vertical_down";
+			Result candidate = new Result(
+					actions,
+					vertical.cost + horizontal.cost,
+					vertical.actions.size() + horizontal.expanded,
+					mode);
+			if (best == null || candidate.cost < best.cost) {
+				best = candidate;
+			}
+		}
+		return best;
+	}
+
+	private static VerticalSegment buildVerticalSegment(
+			Level level,
+			BlockPos start,
+			BlockPos assigned,
+			int delta,
+			SiegePathCostConfig cfg
+	) {
+		List<BreachAction> actions = new ArrayList<>(Math.abs(delta) * 3);
+		BlockPos current = start;
+		int cost = 0;
+		for (int stepIndex = 0; stepIndex < Math.abs(delta); stepIndex++) {
+			if (delta > 0) {
+				BlockPos overhead = current.above();
+				int overheadCost = appendBreak(level, overhead, assigned, cfg, actions);
+				if (overheadCost < 0) {
+					return null;
+				}
+				cost += overheadCost;
+				Direction direction = VERTICAL_STAIR_DIRECTIONS[stepIndex % VERTICAL_STAIR_DIRECTIONS.length];
+				BlockPos next = current.relative(direction).above();
+				if (!withinVerticalWorld(level, next) || next.equals(assigned)) {
+					return null;
+				}
+				Step stair = buildStep(
+						level,
+						assigned,
+						cfg,
+						current,
+						next,
+						false,
+						null,
+						false,
+						true);
+				if (stair == null) {
+					return null;
+				}
+				actions.addAll(stair.actions);
+				cost += stair.cost;
+				current = next;
+			} else {
+				BlockPos next = current.below();
+				if (!withinVerticalWorld(level, next) || next.equals(assigned)) {
+					return null;
+				}
+				Step dig = buildVerticalDownStep(level, assigned, next, cfg);
+				if (dig == null) {
+					return null;
+				}
+				actions.addAll(dig.actions);
+				cost += dig.cost;
+				current = next;
+			}
+		}
+		return new VerticalSegment(current, actions, cost);
+	}
+
+	private static Step buildVerticalDownStep(
+			Level level,
+			BlockPos assigned,
+			BlockPos next,
+			SiegePathCostConfig cfg
+	) {
+		List<BreachAction> actions = new ArrayList<>(2);
+		int cost = 0;
+		if (!SiegeApproachPlanner.isPassable(level, next)
+				&& !SiegeApproachPlanner.isFluid(level, next)) {
+			int breakCost = appendBreak(level, next, assigned, cfg, actions);
+			if (breakCost < 0) {
+				return null;
+			}
+			cost += breakCost;
+		}
+		if (!SiegeApproachPlanner.isFluid(level, next)
+				&& !SiegeApproachPlanner.isPassable(level, next)
+				&& !SiegeApproachPlanner.isSolid(level, next)) {
+			return null;
+		}
+		actions.add(new BreachAction(BreachAction.Type.WALK, next));
+		return new Step(actions, cost + cfg.airCost);
+	}
+
+	private static int appendBreak(
+			Level level,
+			BlockPos pos,
+			BlockPos assigned,
+			SiegePathCostConfig cfg,
+			List<BreachAction> actions
+	) {
+		if (SiegeApproachPlanner.isPassable(level, pos)
+				|| SiegeApproachPlanner.isFluid(level, pos)) {
+			return 0;
+		}
+		if (pos.equals(assigned) || !SiegeApproachPlanner.isSolid(level, pos)) {
+			return -1;
+		}
+		OptionalInt breakCost = cfg.breakCost(level, pos);
+		if (breakCost.isEmpty()) {
+			return -1;
+		}
+		actions.add(new BreachAction(BreachAction.Type.BREAK, pos));
+		return breakCost.getAsInt();
+	}
+
+	private static boolean withinVerticalWorld(Level level, BlockPos pos) {
+		return pos.getY() >= level.getMinY() + 1
+				&& pos.getY() <= level.getMaxY() - 2;
+	}
+
+	/**
+	 * Bounded construction probe for the vanilla-navigation fast path. This intentionally
+	 * limits node expansion; the caller can fall back to the complete nearby search when
+	 * a short BREAK/PLACE detour is not found.
+	 */
+	public static Result findNearbyBounded(
+			Mob mob,
+			BlockPos assigned,
+			int margin,
+			boolean preferConstruction,
+			int maxNodes
+	) {
+		return findNearbyBounded(mob, assigned, margin, preferConstruction, preferConstruction, maxNodes);
+	}
+
+	public static Result findNearbyBounded(
+			Mob mob,
+			BlockPos assigned,
+			int margin,
+			boolean preferConstruction,
+			boolean allowConstruction,
+			int maxNodes
+	) {
+		if (mob == null || assigned == null || !(mob.level() instanceof Level level)) {
+			return null;
+		}
+		return findAstarFrom(
+				level,
+				mob.blockPosition(),
+				assigned,
+				Math.max(4, margin),
+				preferConstruction,
+				Math.max(32, maxNodes),
+				allowConstruction);
 	}
 
 	/**
 	 * 盒外 x 前沿贪心到局部盒入口，再接盒内 A*，返回完整动作队列。
 	 */
 	public static Result findGreedyThenAstar(Mob mob, BlockPos assigned) {
+		return findGreedyThenAstar(mob, assigned, false);
+	}
+
+	/** See {@link #findNearby(Mob, BlockPos, int, boolean)}. */
+	public static Result findGreedyThenAstar(Mob mob, BlockPos assigned, boolean preferConstruction) {
 		if (mob == null || assigned == null || !(mob.level() instanceof Level level)) {
 			return null;
 		}
+		return findGreedyThenAstar(level, mob.blockPosition(), assigned, preferConstruction);
+	}
+
+	public static Result findBetween(Level level, BlockPos start, BlockPos assigned) {
+		return findGreedyThenAstar(level, start, assigned);
+	}
+
+	private static Result findGreedyThenAstar(Level level, BlockPos start, BlockPos assigned) {
+		return findGreedyThenAstar(level, start, assigned, false);
+	}
+
+	private static Result findGreedyThenAstar(
+			Level level,
+			BlockPos start,
+			BlockPos assigned,
+			boolean preferConstruction
+	) {
+		if (level == null || start == null || assigned == null) {
+			return null;
+		}
 		SiegePathCostConfig cfg = SiegePathCostConfig.get();
-		BlockPos start = mob.blockPosition();
 		if (inReach(start, assigned, cfg)) {
 			return Result.empty();
 		}
 		if (inLocalBox(start, assigned, cfg)) {
-			return findAstarFrom(level, start, assigned);
+			return findAstarFrom(level, start, assigned, 0, preferConstruction);
 		}
 
-		GreedyOutcome greedy = runGreedyToBox(level, start, assigned, cfg);
+		GreedyOutcome greedy = runGreedyToBox(level, start, assigned, cfg, preferConstruction);
 		if (greedy == null) {
 			return null;
 		}
@@ -122,7 +392,7 @@ public final class SiegeCostPathfinder {
 			return new Result(actions, greedy.g, greedy.expanded, Result.MODE_GREEDY);
 		}
 
-		Result inside = findAstarFrom(level, greedy.entry, assigned);
+		Result inside = findAstarFrom(level, greedy.entry, assigned, 0, preferConstruction);
 		if (inside == null) {
 			// 至少送到盒内立足格，Goal 可立即再规划盒内 A*
 			return new Result(actions, greedy.g, greedy.expanded, Result.MODE_GREEDY);
@@ -145,6 +415,71 @@ public final class SiegeCostPathfinder {
 	}
 
 	static Result findAstarFrom(Level level, BlockPos start, BlockPos assigned) {
+		return findAstarFrom(level, start, assigned, 0, false);
+	}
+
+	private static Result findAstarFrom(
+			Level level,
+			BlockPos start,
+			BlockPos assigned,
+			int endpointMargin,
+			boolean preferConstruction
+	) {
+		return findAstarFrom(
+				level,
+				start,
+				assigned,
+				endpointMargin,
+				preferConstruction,
+				searchNodeBudget(SiegePathCostConfig.get(), preferConstruction),
+				preferConstruction);
+	}
+
+	private static Result findAstarFrom(
+			Level level,
+			BlockPos start,
+			BlockPos assigned,
+			int endpointMargin,
+			boolean preferConstruction,
+			int maxNodes
+	) {
+		return findAstarFrom(
+				level,
+				start,
+				assigned,
+				endpointMargin,
+				preferConstruction,
+				maxNodes,
+				preferConstruction);
+	}
+
+	private static Result findAstarFrom(
+			Level level,
+			BlockPos start,
+			BlockPos assigned,
+			int endpointMargin,
+			boolean preferConstruction,
+			boolean allowConstruction
+	) {
+		return findAstarFrom(
+				level,
+				start,
+				assigned,
+				endpointMargin,
+				preferConstruction,
+			searchNodeBudget(SiegePathCostConfig.get(), preferConstruction),
+				allowConstruction);
+	}
+
+	private static Result findAstarFrom(
+			Level level,
+			BlockPos start,
+			BlockPos assigned,
+			int endpointMargin,
+			boolean preferConstruction,
+			int maxNodes,
+			boolean allowConstruction
+	) {
 		if (level == null || start == null || assigned == null) {
 			return null;
 		}
@@ -153,20 +488,56 @@ public final class SiegeCostPathfinder {
 			return Result.empty();
 		}
 
-		int minX = assigned.getX() - cfg.localBoxXz;
-		int maxX = assigned.getX() + cfg.localBoxXz;
-		int minY = Math.max(assigned.getY() - cfg.localBoxY, level.getMinY());
-		int maxY = Math.min(assigned.getY() + cfg.localBoxY + 1, level.getMaxY() - 2);
-		int minZ = assigned.getZ() - cfg.localBoxXz;
-		int maxZ = assigned.getZ() + cfg.localBoxXz;
+		int minX;
+		int maxX;
+		int minY;
+		int maxY;
+		int minZ;
+		int maxZ;
+		int horizontalRadius = horizontalSearchRadius(cfg, preferConstruction);
+		if (endpointMargin > 0) {
+			int margin = Math.max(4, endpointMargin);
+			int horizontalMargin = preferConstruction
+					? Math.max(PICKAXE_HORIZONTAL_SEARCH_RADIUS, margin)
+					: margin;
+			int verticalMargin = preferConstruction
+					? Math.max(PICKAXE_ENDPOINT_VERTICAL_MARGIN, margin)
+					: margin;
+			minX = Math.min(start.getX(), assigned.getX()) - horizontalMargin;
+			maxX = Math.max(start.getX(), assigned.getX()) + horizontalMargin;
+			minY = Math.max(Math.min(start.getY(), assigned.getY()) - verticalMargin, level.getMinY());
+			maxY = Math.min(Math.max(start.getY(), assigned.getY()) + verticalMargin + 1, level.getMaxY() - 2);
+			minZ = Math.min(start.getZ(), assigned.getZ()) - horizontalMargin;
+			maxZ = Math.max(start.getZ(), assigned.getZ()) + horizontalMargin;
+		} else {
+			int verticalRadius = verticalSearchRadius(cfg, preferConstruction);
+			minX = assigned.getX() - horizontalRadius;
+			maxX = assigned.getX() + horizontalRadius;
+			minY = Math.max(assigned.getY() - verticalRadius, level.getMinY());
+			maxY = Math.min(assigned.getY() + verticalRadius + 1, level.getMaxY() - 2);
+			minZ = assigned.getZ() - horizontalRadius;
+			maxZ = assigned.getZ() + horizontalRadius;
+		}
 
-		SearchCtx ctx = new SearchCtx(level, assigned, cfg, minX, maxX, minY, maxY, minZ, maxZ);
+		SearchCtx ctx = new SearchCtx(
+				level,
+				assigned,
+				cfg,
+				minX,
+				maxX,
+				minY,
+				maxY,
+				minZ,
+				maxZ,
+				preferConstruction,
+				allowConstruction,
+				assigned.getY() - start.getY() >= HIGH_TARGET_RISE);
 		ctx.seed(start);
 
 		int expanded = 0;
 		BlockPos found = null;
 		double foundG = 0.0D;
-		while (!ctx.open.isEmpty() && expanded < cfg.maxNodes) {
+		while (!ctx.open.isEmpty() && expanded < Math.max(1, maxNodes)) {
 			Frontier cur = ctx.open.poll();
 			if (ctx.stale(cur)) {
 				continue;
@@ -189,21 +560,60 @@ public final class SiegeCostPathfinder {
 		return new Result(actions, foundG, expanded, Result.MODE_ASTAR);
 	}
 
+	private static int searchNodeBudget(SiegePathCostConfig cfg, boolean preferConstruction) {
+		long budget = preferConstruction
+				? (long) cfg.maxNodes * PICKAXE_NODE_BUDGET_MULTIPLIER
+				: cfg.maxNodes;
+		return (int) Math.min(Integer.MAX_VALUE, budget);
+	}
+
+	private static int horizontalSearchRadius(SiegePathCostConfig cfg, boolean preferConstruction) {
+		return preferConstruction
+				? Math.max(PICKAXE_HORIZONTAL_SEARCH_RADIUS, cfg.localBoxXz)
+				: cfg.localBoxXz;
+	}
+
+	private static int verticalSearchRadius(SiegePathCostConfig cfg, boolean preferConstruction) {
+		return preferConstruction
+				? Math.max(PICKAXE_VERTICAL_SEARCH_RADIUS, cfg.localBoxY)
+				: cfg.localBoxY;
+	}
+
 	/**
 	 * x 前沿贪心：维护约 {@code greedyFrontierX} 个前沿节点及其邻边 f；
 	 * 每次取全局最小 f 邻边扩展，并丢掉最旧前沿的邻边数据；父指针树倒查路线。
 	 * 目标：抵达局部盒内立足格（交给 A*）或直接挖掘盒。
 	 */
-	private static GreedyOutcome runGreedyToBox(Level level, BlockPos start, BlockPos assigned, SiegePathCostConfig cfg) {
+	private static GreedyOutcome runGreedyToBox(
+			Level level,
+			BlockPos start,
+			BlockPos assigned,
+			SiegePathCostConfig cfg,
+			boolean preferConstruction
+	) {
 		int margin = Math.max(cfg.searchExpand, 8);
-		int minX = Math.min(start.getX(), assigned.getX() - cfg.localBoxXz) - margin;
-		int maxX = Math.max(start.getX(), assigned.getX() + cfg.localBoxXz) + margin;
-		int minY = Math.max(Math.min(start.getY(), assigned.getY() - cfg.localBoxY) - margin, level.getMinY());
-		int maxY = Math.min(Math.max(start.getY(), assigned.getY() + cfg.localBoxY) + margin + 1, level.getMaxY() - 2);
-		int minZ = Math.min(start.getZ(), assigned.getZ() - cfg.localBoxXz) - margin;
-		int maxZ = Math.max(start.getZ(), assigned.getZ() + cfg.localBoxXz) + margin;
+		int horizontalRadius = horizontalSearchRadius(cfg, preferConstruction);
+		int minX = Math.min(start.getX(), assigned.getX() - horizontalRadius) - margin;
+		int maxX = Math.max(start.getX(), assigned.getX() + horizontalRadius) + margin;
+		int verticalRadius = verticalSearchRadius(cfg, preferConstruction);
+		int minY = Math.max(Math.min(start.getY(), assigned.getY() - verticalRadius) - margin, level.getMinY());
+		int maxY = Math.min(Math.max(start.getY(), assigned.getY() + verticalRadius) + margin + 1, level.getMaxY() - 2);
+		int minZ = Math.min(start.getZ(), assigned.getZ() - horizontalRadius) - margin;
+		int maxZ = Math.max(start.getZ(), assigned.getZ() + horizontalRadius) + margin;
 
-		SearchCtx ctx = new SearchCtx(level, assigned, cfg, minX, maxX, minY, maxY, minZ, maxZ);
+		SearchCtx ctx = new SearchCtx(
+				level,
+				assigned,
+				cfg,
+				minX,
+				maxX,
+				minY,
+				maxY,
+				minZ,
+				maxZ,
+				preferConstruction,
+				preferConstruction,
+				assigned.getY() - start.getY() >= HIGH_TARGET_RISE);
 		ctx.bestG.put(start.asLong(), 0.0D);
 
 		int frontierX = cfg.greedyFrontierX;
@@ -227,7 +637,8 @@ public final class SiegeCostPathfinder {
 		trimFrontier(frontier, frontierX);
 
 		int expanded = 1;
-		while (expanded < cfg.maxNodes) {
+		int greedyBudget = Math.max(64, searchNodeBudget(cfg, preferConstruction) / 2);
+		while (expanded < greedyBudget) {
 			EdgePick pick = pickMinEdge(frontier);
 			if (pick == null) {
 				return null;
@@ -324,48 +735,146 @@ public final class SiegeCostPathfinder {
 		SiegePathCostConfig cfg = ctx.cfg;
 		for (Direction dir : Direction.Plane.HORIZONTAL) {
 			for (int dy = -1; dy <= 1; dy++) {
-				BlockPos dest = pos.relative(dir).offset(0, dy, 0);
+					BlockPos dest = pos.relative(dir).offset(0, dy, 0);
 				offerMove(ctx, pos, dest, g, sink);
-			}
-			BlockPos fluidCell = pos.relative(dir);
-			if (ctx.inSearchBox(fluidCell)
-					&& SiegeApproachPlanner.isFluid(level, fluidCell)
-					&& canPlace(level, fluidCell, assigned, cfg)) {
-				BlockPos stand = fluidCell.above();
-				if (ctx.inSearchBox(stand) && !stand.equals(assigned)) {
-					Step step = buildStep(level, assigned, cfg, stand, true, fluidCell);
-					if (step != null) {
-						sink.accept(pos, stand, g, step);
-					}
-				}
 			}
 		}
 
 		BlockPos up = pos.above();
-		if (ctx.inSearchBox(up) && !up.equals(assigned)) {
-			Step pillar = buildPillarUp(level, assigned, cfg, pos, up);
+		boolean hasUpwardStair = ctx.preferConstruction
+				&& ctx.allowConstruction
+				&& hasConstructionStairNeighbor(ctx, pos, 1);
+		if (ctx.inSearchBox(up)
+				&& !up.equals(assigned)
+				&& !hasUpwardStair) {
+			Step pillar = buildPillarUp(
+					level,
+					assigned,
+					cfg,
+					pos,
+					up,
+					ctx.preferConstruction,
+					ctx.allowConstruction);
 			if (pillar != null) {
+				int verticalPenalty = ctx.preferStairs ? UPWARD_PILLAR_PENALTY : 0;
+				if (hasUpwardStair) {
+					verticalPenalty += CONSTRUCTION_VERTICAL_FALLBACK_PENALTY;
+				}
+				if (verticalPenalty > 0) {
+					pillar = new Step(pillar.actions, pillar.cost + verticalPenalty);
+				}
 				sink.accept(pos, up, g, pillar);
 			}
 		}
 
 		BlockPos down = pos.below();
-		if (ctx.inSearchBox(down) && !down.equals(assigned)) {
-			offerMove(ctx, pos, down, g, sink);
+		boolean hasDownwardStair = ctx.preferConstruction
+				&& ctx.allowConstruction
+				&& hasConstructionStairNeighbor(ctx, pos, -1);
+		if (ctx.inSearchBox(down)
+				&& !down.equals(assigned)
+				&& !hasDownwardStair) {
+			offerMove(
+					ctx,
+					pos,
+					down,
+					g,
+					sink,
+					hasDownwardStair ? CONSTRUCTION_VERTICAL_FALLBACK_PENALTY : 0);
 		}
 	}
 
+	private static boolean hasConstructionStairNeighbor(SearchCtx ctx, BlockPos from, int verticalOffset) {
+		for (Direction direction : Direction.Plane.HORIZONTAL) {
+			BlockPos dest = from.relative(direction).offset(0, verticalOffset, 0);
+			if (!ctx.inSearchBox(dest)
+					|| !ctx.inSearchBox(dest.above())
+					|| dest.equals(ctx.assigned)) {
+				continue;
+			}
+			if (buildStep(
+					ctx.level,
+					ctx.assigned,
+					ctx.cfg,
+					from,
+					dest,
+					false,
+					null,
+					ctx.preferConstruction,
+					ctx.allowConstruction) != null) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private static void offerMove(SearchCtx ctx, BlockPos from, BlockPos dest, double fromG, NeighborSink sink) {
-		if (!ctx.inSearchBox(dest)
-				|| !ctx.inSearchBox(dest.above())
-				|| dest.equals(ctx.assigned)) {
+		offerMove(ctx, from, dest, fromG, sink, 0);
+	}
+
+	private static void offerMove(
+			SearchCtx ctx,
+			BlockPos from,
+			BlockPos dest,
+			double fromG,
+			NeighborSink sink,
+			int extraCost
+	) {
+		BlockPos movementDest = resolveWaterBridgeDestination(ctx, from, dest);
+		if (movementDest == null
+				|| !ctx.inSearchBox(movementDest)
+				|| !ctx.inSearchBox(movementDest.above())
+				|| movementDest.equals(ctx.assigned)) {
 			return;
 		}
-		Step step = buildStep(ctx.level, ctx.assigned, ctx.cfg, dest, false, null);
+				Step step = buildStep(
+					ctx.level,
+					ctx.assigned,
+					ctx.cfg,
+					from,
+					movementDest,
+					false,
+					null,
+					ctx.preferConstruction,
+					ctx.allowConstruction);
 		if (step == null) {
 			return;
 		}
-		sink.accept(from, dest, fromG, step);
+		if (ctx.preferStairs && movementDest.getY() > from.getY()
+				&& containsBreak(step.actions)
+				&& !containsPlace(step.actions)) {
+			step = new Step(step.actions, step.cost + UPWARD_DIG_PENALTY);
+		}
+		if (extraCost > 0) {
+			step = new Step(step.actions, step.cost + extraCost);
+		}
+		sink.accept(from, movementDest, fromG, step);
+	}
+
+	private static BlockPos resolveWaterBridgeDestination(SearchCtx ctx, BlockPos from, BlockPos dest) {
+		if (!ctx.allowConstruction
+				|| dest.getY() != from.getY()
+				|| dest.getX() == from.getX() && dest.getZ() == from.getZ()
+				|| !SiegeApproachPlanner.isWater(ctx.level, dest)) {
+			return dest;
+		}
+		BlockPos landing = dest.above();
+		if (!ctx.inSearchBox(landing)
+				|| !ctx.inSearchBox(landing.above())
+				|| landing.equals(ctx.assigned)
+				|| SiegeApproachPlanner.isWater(ctx.level, landing)
+				|| SiegeApproachPlanner.isWater(ctx.level, landing.above())) {
+			return null;
+		}
+		return landing;
+	}
+
+	private static boolean containsBreak(List<BreachAction> actions) {
+		return actions.stream().anyMatch(action -> action.type() == BreachAction.Type.BREAK);
+	}
+
+	private static boolean containsPlace(List<BreachAction> actions) {
+		return actions.stream().anyMatch(action -> action.type() == BreachAction.Type.PLACE);
 	}
 
 	/**
@@ -375,22 +884,27 @@ public final class SiegeCostPathfinder {
 			Level level,
 			BlockPos assigned,
 			SiegePathCostConfig cfg,
+			BlockPos from,
 			BlockPos dest,
 			boolean forcePlaceSupport,
-			BlockPos forcedPlacePos
+			BlockPos forcedPlacePos,
+			boolean preferConstruction,
+			boolean allowConstruction
 	) {
 		BlockPos head = dest.above();
 		BlockPos support = dest.below();
 		List<BreachAction> prep = new ArrayList<>(4);
 		int cost = 0;
 
-		ClearResult footClear = clearBodyCell(level, assigned, cfg, dest, prep);
+		ClearResult footClear = clearBodyCell(
+				level, assigned, cfg, dest, prep, preferConstruction, allowConstruction);
 		if (footClear == ClearResult.BLOCKED) {
 			return null;
 		}
 		cost += footClear.cost;
 
-		ClearResult headClear = clearBodyCell(level, assigned, cfg, head, prep);
+		ClearResult headClear = clearBodyCell(
+				level, assigned, cfg, head, prep, preferConstruction, allowConstruction);
 		if (headClear == ClearResult.BLOCKED) {
 			return null;
 		}
@@ -401,13 +915,21 @@ public final class SiegeCostPathfinder {
 				return null;
 			}
 			prep.add(new BreachAction(BreachAction.Type.PLACE, forcedPlacePos));
-			cost += cfg.placeCost;
+			cost += placeCost(level, forcedPlacePos, cfg, preferConstruction);
 		} else {
-			SupportResult supportResult = ensureSupport(level, assigned, cfg, support, prep);
+			SupportResult supportResult = ensureSupport(
+					level, assigned, cfg, support, prep, preferConstruction, allowConstruction);
 			if (supportResult == SupportResult.BLOCKED) {
 				return null;
 			}
 			cost += supportResult.cost;
+		}
+		if (preferConstruction && allowConstruction && from != null
+				&& (from.getX() != dest.getX() || from.getZ() != dest.getZ())
+				&& (from.getY() == dest.getY()
+						|| dest.getY() == from.getY() + 1
+								&& SiegeApproachPlanner.isWater(level, dest.below()))) {
+			cost += addRoadShoulder(level, assigned, cfg, from, dest, prep, preferConstruction);
 		}
 
 		cost += cfg.airCost;
@@ -415,7 +937,15 @@ public final class SiegeCostPathfinder {
 		return new Step(prep, cost);
 	}
 
-	private static Step buildPillarUp(Level level, BlockPos assigned, SiegePathCostConfig cfg, BlockPos from, BlockPos up) {
+	private static Step buildPillarUp(
+			Level level,
+			BlockPos assigned,
+			SiegePathCostConfig cfg,
+			BlockPos from,
+			BlockPos up,
+			boolean preferConstruction,
+			boolean allowConstruction
+	) {
 		BlockPos upHead = up.above();
 		if (up.equals(assigned) || upHead.equals(assigned)) {
 			return null;
@@ -423,30 +953,62 @@ public final class SiegeCostPathfinder {
 		List<BreachAction> prep = new ArrayList<>(4);
 		int cost = 0;
 
-		ClearResult upClear = clearBodyCell(level, assigned, cfg, up, prep);
+		ClearResult upClear = clearBodyCell(
+				level, assigned, cfg, up, prep, preferConstruction, allowConstruction);
 		if (upClear == ClearResult.BLOCKED) {
 			return null;
 		}
 		cost += upClear.cost;
-		ClearResult headClear = clearBodyCell(level, assigned, cfg, upHead, prep);
+		ClearResult headClear = clearBodyCell(
+				level, assigned, cfg, upHead, prep, preferConstruction, allowConstruction);
 		if (headClear == ClearResult.BLOCKED) {
 			return null;
 		}
 		cost += headClear.cost;
 
-		if (!canPlace(level, from, assigned, cfg) && !SiegeApproachPlanner.isSturdySupport(level, from)) {
-			return null;
-		}
-		if (!SiegeApproachPlanner.isSturdySupport(level, from) || !SiegeApproachPlanner.isSolid(level, from)) {
-			if (!canPlace(level, from, assigned, cfg)) {
+		if (!allowConstruction) {
+			if (!SiegeApproachPlanner.isSturdySupport(level, from)) {
 				return null;
 			}
-			prep.add(new BreachAction(BreachAction.Type.PLACE, from));
-			cost += cfg.placeCost;
+			cost += cfg.airCost;
+			prep.add(new BreachAction(BreachAction.Type.WALK, up));
+			return new Step(prep, cost);
 		}
-		cost += cfg.airCost;
-		prep.add(new BreachAction(BreachAction.Type.WALK, up));
-		return new Step(prep, cost);
+		if (SiegeApproachPlanner.isSturdySupport(level, from)
+				&& SiegeApproachPlanner.isSolid(level, from)) {
+			cost += cfg.airCost;
+			prep.add(new BreachAction(BreachAction.Type.WALK, up));
+			return new Step(prep, cost);
+		}
+		if (from.equals(assigned) || !canPlace(level, from, assigned, cfg, from)) {
+			return null;
+		}
+		for (Direction direction : VERTICAL_STAIR_DIRECTIONS) {
+			BlockPos staging = from.relative(direction);
+			if (!staging.equals(assigned)) {
+				Step stagingStep = buildStep(
+						level,
+						assigned,
+						cfg,
+						from,
+						staging,
+						false,
+						null,
+						preferConstruction,
+						allowConstruction);
+				if (stagingStep == null) {
+					continue;
+				}
+				prep.addAll(stagingStep.actions);
+				cost += stagingStep.cost;
+				prep.add(new BreachAction(BreachAction.Type.PLACE, from));
+				cost += placeCost(level, from, cfg, preferConstruction);
+				cost += cfg.airCost;
+				prep.add(new BreachAction(BreachAction.Type.WALK, up));
+				return new Step(prep, cost);
+			}
+		}
+		return null;
 	}
 
 	private static ClearResult clearBodyCell(
@@ -454,15 +1016,23 @@ public final class SiegeCostPathfinder {
 			BlockPos assigned,
 			SiegePathCostConfig cfg,
 			BlockPos cell,
-			List<BreachAction> prep
+			List<BreachAction> prep,
+			boolean preferConstruction,
+			boolean allowConstruction
 	) {
 		if (cell.equals(assigned)) {
 			return ClearResult.BLOCKED;
+		}
+		if (SiegeApproachPlanner.isWater(level, cell)) {
+			return ClearResult.ok(waterCost(cfg, preferConstruction));
 		}
 		if (SiegeApproachPlanner.isPassable(level, cell)) {
 			return ClearResult.ok(0);
 		}
 		if (cfg.isImpassable(level, cell)) {
+			return ClearResult.BLOCKED;
+		}
+		if (!allowConstruction) {
 			return ClearResult.BLOCKED;
 		}
 		OptionalInt breakCost = cfg.breakCost(level, cell);
@@ -475,12 +1045,12 @@ public final class SiegeCostPathfinder {
 					return ClearResult.BLOCKED;
 				}
 				prep.add(new BreachAction(BreachAction.Type.BREAK, cell));
-				return ClearResult.ok(c);
+				return ClearResult.ok(breakCost(c, preferConstruction));
 			}
 			return ClearResult.BLOCKED;
 		}
 		prep.add(new BreachAction(BreachAction.Type.BREAK, cell));
-		return ClearResult.ok(breakCost.getAsInt());
+		return ClearResult.ok(breakCost(breakCost.getAsInt(), preferConstruction));
 	}
 
 	private static SupportResult ensureSupport(
@@ -488,7 +1058,9 @@ public final class SiegeCostPathfinder {
 			BlockPos assigned,
 			SiegePathCostConfig cfg,
 			BlockPos support,
-			List<BreachAction> prep
+			List<BreachAction> prep,
+			boolean preferConstruction,
+			boolean allowConstruction
 	) {
 		if (SiegeApproachPlanner.isSturdySupport(level, support)) {
 			return SupportResult.ok(0);
@@ -496,9 +1068,12 @@ public final class SiegeCostPathfinder {
 		if (support.equals(assigned)) {
 			return SupportResult.BLOCKED;
 		}
+		if (!allowConstruction) {
+			return SupportResult.BLOCKED;
+		}
 		if (canPlace(level, support, assigned, cfg)) {
 			prep.add(new BreachAction(BreachAction.Type.PLACE, support));
-			return SupportResult.ok(cfg.placeCost);
+			return SupportResult.ok(placeCost(level, support, cfg, preferConstruction));
 		}
 		if (cfg.isImpassable(level, support)) {
 			return SupportResult.BLOCKED;
@@ -509,20 +1084,90 @@ public final class SiegeCostPathfinder {
 				return SupportResult.BLOCKED;
 			}
 			prep.add(new BreachAction(BreachAction.Type.BREAK, support));
-			if (!canPlaceAfterBreak(level, support, assigned)) {
+			if (!canPlaceAfterBreak(level, support, assigned)
+					|| !SiegeApproachPlanner.isPlacementCellClear(level, support)) {
 				return SupportResult.BLOCKED;
 			}
 			prep.add(new BreachAction(BreachAction.Type.PLACE, support));
-			return SupportResult.ok(breakCost.getAsInt() + cfg.placeCost);
+			return SupportResult.ok(
+					breakCost(breakCost.getAsInt(), preferConstruction)
+							+ placeCost(level, support, cfg, preferConstruction));
 		}
 		return SupportResult.BLOCKED;
 	}
 
 	private static boolean canPlace(Level level, BlockPos pos, BlockPos assigned, SiegePathCostConfig cfg) {
+		return canPlace(level, pos, assigned, cfg, null);
+	}
+
+	private static boolean canPlace(
+			Level level,
+			BlockPos pos,
+			BlockPos assigned,
+			SiegePathCostConfig cfg,
+			BlockPos occupiedCellAllowed
+	) {
 		if (pos.equals(assigned) || cfg.isImpassable(level, pos)) {
 			return false;
 		}
-		return SiegeApproachPlanner.canPlaceCobble(level, pos, assigned);
+		return SiegeApproachPlanner.canPlaceCobble(level, pos, assigned)
+				&& (pos.equals(occupiedCellAllowed)
+						|| SiegeApproachPlanner.isPlacementCellClear(level, pos));
+	}
+
+	private static int placeCost(
+			Level level,
+			BlockPos pos,
+			SiegePathCostConfig cfg,
+			boolean preferConstruction
+	) {
+		int baseCost = SiegeApproachPlanner.isWater(level, pos)
+				? cfg.placeCost
+				: cfg.nonWaterPlaceCost;
+		return preferConstruction ? Math.max(1, baseCost / 6) : baseCost;
+	}
+
+	private static int addRoadShoulder(
+			Level level,
+			BlockPos assigned,
+			SiegePathCostConfig cfg,
+			BlockPos from,
+			BlockPos dest,
+			List<BreachAction> prep,
+			boolean preferConstruction
+	) {
+		Direction travel = from.getX() != dest.getX()
+				? (dest.getX() > from.getX() ? Direction.EAST : Direction.WEST)
+				: (dest.getZ() > from.getZ() ? Direction.SOUTH : Direction.NORTH);
+		Direction side = travel.getAxis() == Direction.Axis.X ? Direction.NORTH : Direction.EAST;
+		BlockPos shoulder = dest.relative(side);
+		BlockPos shoulderHead = shoulder.above();
+		BlockPos shoulderFloor = shoulder.below();
+		boolean waterShoulder = SiegeApproachPlanner.isWater(level, shoulderFloor);
+		if (shoulder.equals(assigned)
+				|| shoulderHead.equals(assigned)
+				|| !SiegeApproachPlanner.isPassable(level, shoulder)
+				|| !SiegeApproachPlanner.isPassable(level, shoulderHead)
+				|| !waterShoulder && !SiegeApproachPlanner.isSturdySupport(level, shoulderFloor.below())
+				|| SiegeApproachPlanner.isSturdySupport(level, shoulderFloor)) {
+			return 0;
+		}
+		if (!canPlace(level, shoulderFloor, assigned, cfg)) {
+			return 0;
+		}
+		prep.add(new BreachAction(BreachAction.Type.PLACE, shoulderFloor));
+		return placeCost(level, shoulderFloor, cfg, preferConstruction);
+	}
+
+	private static int breakCost(int baseCost, boolean preferConstruction) {
+		return preferConstruction ? Math.max(1, baseCost / 4) : baseCost;
+	}
+
+	private static int waterCost(SiegePathCostConfig cfg, boolean preferConstruction) {
+		if (!preferConstruction) {
+			return cfg.waterCost;
+		}
+		return Math.max(2, cfg.airCost + Math.max(1, cfg.placeCost));
 	}
 
 	private static boolean canPlaceAfterBreak(Level level, BlockPos pos, BlockPos assigned) {
@@ -595,6 +1240,9 @@ public final class SiegeCostPathfinder {
 	private record Step(List<BreachAction> actions, int cost) {
 	}
 
+	private record VerticalSegment(BlockPos end, List<BreachAction> actions, int cost) {
+	}
+
 	private record ClearResult(int cost, boolean blocked) {
 		static final ClearResult BLOCKED = new ClearResult(0, true);
 
@@ -661,6 +1309,9 @@ public final class SiegeCostPathfinder {
 		final Level level;
 		final BlockPos assigned;
 		final SiegePathCostConfig cfg;
+		final boolean preferConstruction;
+		final boolean allowConstruction;
+		final boolean preferStairs;
 		final int minX;
 		final int maxX;
 		final int minY;
@@ -681,11 +1332,17 @@ public final class SiegeCostPathfinder {
 				int minY,
 				int maxY,
 				int minZ,
-				int maxZ
+				int maxZ,
+				boolean preferConstruction,
+				boolean allowConstruction,
+				boolean preferStairs
 		) {
 			this.level = level;
 			this.assigned = assigned;
 			this.cfg = cfg;
+			this.preferConstruction = preferConstruction;
+			this.allowConstruction = allowConstruction;
+			this.preferStairs = preferStairs;
 			this.minX = minX;
 			this.maxX = maxX;
 			this.minY = minY;

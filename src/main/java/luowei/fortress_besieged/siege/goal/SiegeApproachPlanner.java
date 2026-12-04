@@ -2,8 +2,12 @@ package luowei.fortress_besieged.siege.goal;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -38,6 +42,10 @@ public final class SiegeApproachPlanner {
 		return !level.getBlockState(pos).getFluidState().isEmpty();
 	}
 
+	public static boolean isWater(Level level, BlockPos pos) {
+		return level.getFluidState(pos).is(FluidTags.WATER);
+	}
+
 	public static boolean isPassable(Level level, BlockPos pos) {
 		BlockState state = level.getBlockState(pos);
 		return state.getCollisionShape(level, pos).isEmpty() && state.getFluidState().isEmpty();
@@ -60,5 +68,17 @@ public final class SiegeApproachPlanner {
 			return false;
 		}
 		return state.isAir() || !state.getFluidState().isEmpty() || state.canBeReplaced();
+	}
+
+	public static boolean isPlacementCellClear(Level level, BlockPos pos) {
+		if (level == null || pos == null) {
+			return false;
+		}
+		return level.getEntities(
+				(Entity) null,
+				new AABB(pos),
+				entity -> entity.isAlive()
+						&& entity.isPickable()
+						&& !(entity instanceof ItemEntity)).isEmpty();
 	}
 }

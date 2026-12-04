@@ -48,8 +48,19 @@ public final class BloodMoon {
 		long timeOfDay = SiegeDayClock.timeOfDay(level);
 		long dayIndex = SiegeDayClock.dayIndex(level);
 		boolean inWindow = SiegeDayClock.inWindow(SiegeProgression.sharedDutyWindow(), timeOfDay);
+		// Older saves latched forced until /siege bloodmoon stop. Drop that latch.
+		if (data.forced()) {
+			data.setForced(false);
+			if (!inWindow && data.active()) {
+				data.setActive(false);
+				announce(server, false);
+				return;
+			}
+		}
 		if (!inWindow) {
-			if (data.active() && !data.forced()) {
+			// lastRollDayIndex == dayIndex means today's duty window already opened.
+			// /siege bloodmoon start before the window leaves the previous day, so it stays up.
+			if (data.active() && data.lastRollDayIndex() == dayIndex) {
 				data.setActive(false);
 				announce(server, false);
 			}
@@ -59,11 +70,7 @@ public final class BloodMoon {
 			return;
 		}
 		data.setLastRollDayIndex(dayIndex);
-		if (data.forced()) {
-			if (!data.active()) {
-				data.setActive(true);
-				announce(server, true);
-			}
+		if (data.active()) {
 			return;
 		}
 		boolean start = level.random.nextFloat() < START_CHANCE;
@@ -73,9 +80,22 @@ public final class BloodMoon {
 		}
 	}
 
+	/**
+	 * Turn the blood moon on for one duty window. It ends at {@code 23000}, same as a natural rise.
+	 * A start before the window stays up through that window; it does not latch across later days.
+	 */
 	public static boolean start(MinecraftServer server) {
 		BloodMoonSavedData data = BloodMoonSavedData.get(server);
-		data.setForced(true);
+		data.setForced(false);
+		ServerLevel overworld = server.overworld();
+		long dayIndex = SiegeDayClock.dayIndex(overworld);
+		boolean inWindow = SiegeDayClock.inWindow(
+				SiegeProgression.sharedDutyWindow(), SiegeDayClock.timeOfDay(overworld));
+		if (!inWindow) {
+			data.setLastRollDayIndex(dayIndex - 1L);
+		} else if (data.lastRollDayIndex() != dayIndex) {
+			data.setLastRollDayIndex(dayIndex);
+		}
 		if (data.active()) {
 			syncAll(server);
 			return false;

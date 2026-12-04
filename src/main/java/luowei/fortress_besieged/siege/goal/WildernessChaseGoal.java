@@ -11,7 +11,7 @@ import luowei.fortress_besieged.siege.targeting.SiegeTargeting;
 /**
  * Wilderness-only: chase a {@link SiegeTargeting} whitelist target if one is in range.
  * No DESTROY / ASSAULT / idle-dice-to-mine. If nobody to chase, {@code canUse} is false
- * and wander takes over. Bow skeletons / ghasts only set the target and keep vanilla ranged AI.
+ * and wander takes over. Bow skeletons, crossbow pillagers, witches, and ghasts only set the target and keep vanilla ranged AI.
  */
 public class WildernessChaseGoal extends Goal {
 	private final Mob mob;

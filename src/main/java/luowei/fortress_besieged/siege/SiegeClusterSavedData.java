@@ -19,6 +19,8 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
 
+import luowei.fortress_besieged.siege.path.SiegeChunkConnectivityMap;
+
 /**
  * 维度级集群存档。文件：{@code <dimension>/data/fortress_besieged_clusters.dat}
  *（主世界在 {@code saves/<world>/data/}）。
@@ -48,6 +50,14 @@ public final class SiegeClusterSavedData extends SavedData {
 
 	private static final Codec<Map<UUID, List<UUID>>> UUID_LIST_MAP_CODEC =
 			Codec.unboundedMap(UUIDUtil.STRING_CODEC, UUIDUtil.CODEC.listOf());
+	private static final Codec<SiegeChunkConnectivityMap.Snapshot> CHUNK_EDGE_CODEC = RecordCodecBuilder.create(instance -> instance.group(
+			ChunkPos.CODEC.fieldOf("from").forGetter(SiegeChunkConnectivityMap.Snapshot::from),
+			ChunkPos.CODEC.fieldOf("to").forGetter(SiegeChunkConnectivityMap.Snapshot::to),
+			Codec.INT.fieldOf("score").forGetter(SiegeChunkConnectivityMap.Snapshot::score),
+			Codec.LONG.fieldOf("updatedAt").forGetter(SiegeChunkConnectivityMap.Snapshot::updatedAt),
+			Codec.BOOL.optionalFieldOf("priorityUnknown", false)
+					.forGetter(SiegeChunkConnectivityMap.Snapshot::priorityUnknown)
+	).apply(instance, SiegeChunkConnectivityMap.Snapshot::new));
 
 	public static final Codec<UnitSnapshot> UNIT_CODEC = RecordCodecBuilder.create(instance -> instance.group(
 			UUIDUtil.CODEC.fieldOf("mobId").forGetter(UnitSnapshot::mobId),
@@ -55,7 +65,10 @@ public final class SiegeClusterSavedData extends SavedData {
 			BlockPos.CODEC.optionalFieldOf("trackedBlock").forGetter(UnitSnapshot::trackedBlock),
 			UUIDUtil.CODEC.optionalFieldOf("initialChaseId").forGetter(UnitSnapshot::initialChaseId),
 			UUIDUtil.CODEC.optionalFieldOf("currentChaseId").forGetter(UnitSnapshot::currentChaseId),
-			Codec.BOOL.optionalFieldOf("firstTargetRollDone", false).forGetter(UnitSnapshot::firstTargetRollDone)
+			Codec.BOOL.optionalFieldOf("firstTargetRollDone", false).forGetter(UnitSnapshot::firstTargetRollDone),
+			Codec.LONG.optionalFieldOf("miningDeadlineTick", 0L).forGetter(UnitSnapshot::miningDeadlineTick),
+			UUIDUtil.CODEC.optionalFieldOf("squadLeaderId").forGetter(UnitSnapshot::squadLeaderId),
+			Codec.INT.optionalFieldOf("squadSlot", 0).forGetter(UnitSnapshot::squadSlot)
 	).apply(instance, UnitSnapshot::new));
 
 	public static final Codec<ClusterSnapshot> CLUSTER_CODEC = RecordCodecBuilder.create(instance -> instance.group(
@@ -74,27 +87,37 @@ public final class SiegeClusterSavedData extends SavedData {
 			UUID_LIST_MAP_CODEC.optionalFieldOf("attackToUnits", Map.of())
 					.forGetter(ClusterSnapshot::attackToUnits),
 			UUID_LIST_MAP_CODEC.optionalFieldOf("globalPlayerMap", Map.of())
-					.forGetter(ClusterSnapshot::globalPlayerMap)
+					.forGetter(ClusterSnapshot::globalPlayerMap),
+			CHUNK_EDGE_CODEC.listOf().optionalFieldOf("chunkConnectivity", List.of())
+					.forGetter(ClusterSnapshot::chunkConnectivity)
 	).apply(instance, ClusterSnapshot::new));
 
 	private static final Codec<SiegeClusterSavedData> CODEC = RecordCodecBuilder.create(instance -> instance.group(
 			CLUSTER_CODEC.listOf().fieldOf("clusters").forGetter(SiegeClusterSavedData::clusters),
 			UUIDUtil.CODEC.listOf().optionalFieldOf("pendingDiscard", List.of())
-					.forGetter(SiegeClusterSavedData::pendingDiscard)
+					.forGetter(SiegeClusterSavedData::pendingDiscard),
+			CHUNK_EDGE_CODEC.listOf().optionalFieldOf("chunkConnectivity", List.of())
+					.forGetter(SiegeClusterSavedData::chunkConnectivity)
 	).apply(instance, SiegeClusterSavedData::new));
 
 	public static final SavedDataType<SiegeClusterSavedData> TYPE = new SavedDataType<>(
 			ID,
-			ctx -> new SiegeClusterSavedData(List.of(), List.of()),
+			ctx -> new SiegeClusterSavedData(List.of(), List.of(), List.of()),
 			ctx -> CODEC,
 			DataFixTypes.SAVED_DATA_COMMAND_STORAGE);
 
 	private List<ClusterSnapshot> clusters;
 	private List<UUID> pendingDiscard;
+	private List<SiegeChunkConnectivityMap.Snapshot> chunkConnectivity;
 
-	private SiegeClusterSavedData(List<ClusterSnapshot> clusters, List<UUID> pendingDiscard) {
+	private SiegeClusterSavedData(
+			List<ClusterSnapshot> clusters,
+			List<UUID> pendingDiscard,
+			List<SiegeChunkConnectivityMap.Snapshot> chunkConnectivity
+	) {
 		this.clusters = clusters == null ? List.of() : List.copyOf(clusters);
 		this.pendingDiscard = pendingDiscard == null ? List.of() : List.copyOf(pendingDiscard);
+		this.chunkConnectivity = chunkConnectivity == null ? List.of() : List.copyOf(chunkConnectivity);
 	}
 
 	public static SiegeClusterSavedData get(ServerLevel level) {
@@ -109,9 +132,18 @@ public final class SiegeClusterSavedData extends SavedData {
 		return pendingDiscard;
 	}
 
-	public void replace(List<ClusterSnapshot> next, List<UUID> pending) {
+	public List<SiegeChunkConnectivityMap.Snapshot> chunkConnectivity() {
+		return chunkConnectivity;
+	}
+
+	public void replace(
+			List<ClusterSnapshot> next,
+			List<UUID> pending,
+			List<SiegeChunkConnectivityMap.Snapshot> connectivity
+	) {
 		this.clusters = next == null ? List.of() : List.copyOf(next);
 		this.pendingDiscard = pending == null ? List.of() : List.copyOf(pending);
+		this.chunkConnectivity = connectivity == null ? List.of() : List.copyOf(connectivity);
 		setDirty();
 	}
 
@@ -121,7 +153,10 @@ public final class SiegeClusterSavedData extends SavedData {
 			Optional<BlockPos> trackedBlock,
 			Optional<UUID> initialChaseId,
 			Optional<UUID> currentChaseId,
-			boolean firstTargetRollDone
+			boolean firstTargetRollDone,
+			long miningDeadlineTick,
+			Optional<UUID> squadLeaderId,
+			int squadSlot
 	) {
 		public static UnitSnapshot from(SiegeUnitRecord record) {
 			return new UnitSnapshot(
@@ -130,16 +165,23 @@ public final class SiegeClusterSavedData extends SavedData {
 					Optional.ofNullable(record.getTrackedBlock()),
 					Optional.ofNullable(record.getInitialChaseId()),
 					Optional.ofNullable(record.getCurrentChaseId()),
-					record.isFirstTargetRollDone());
+					record.isFirstTargetRollDone(),
+					record.getMiningDeadlineTick(),
+					Optional.ofNullable(record.getSquadLeaderId()),
+					record.getSquadSlot());
 		}
 
 		public SiegeUnitRecord toRecord() {
 			SiegeUnitRecord record = new SiegeUnitRecord(mobId);
-			record.setMode(mode);
+			// A travel route contains runtime-only waypoint actions, so it must be replanned after loading.
+			record.setMode(mode == SiegeUnitMode.TRAVEL ? SiegeUnitMode.IDLE : mode);
 			trackedBlock.ifPresent(record::setTrackedBlock);
 			initialChaseId.ifPresent(record::setInitialChaseId);
 			currentChaseId.ifPresent(record::setCurrentChaseId);
 			record.setFirstTargetRollDone(firstTargetRollDone);
+			record.setMiningDeadlineTick(miningDeadlineTick);
+			squadLeaderId.ifPresent(record::setSquadLeaderId);
+			record.setSquadSlot(squadSlot);
 			return record;
 		}
 	}
@@ -157,13 +199,15 @@ public final class SiegeClusterSavedData extends SavedData {
 			List<UnitSnapshot> units,
 			List<UUID> attackTrackList,
 			Map<UUID, List<UUID>> attackToUnits,
-			Map<UUID, List<UUID>> globalPlayerMap
+			Map<UUID, List<UUID>> globalPlayerMap,
+			List<SiegeChunkConnectivityMap.Snapshot> chunkConnectivity
 	) {
 		public ClusterSnapshot {
 			units = units == null ? List.of() : List.copyOf(units);
 			attackTrackList = attackTrackList == null ? List.of() : List.copyOf(attackTrackList);
 			attackToUnits = copyUuidListMap(attackToUnits);
 			globalPlayerMap = copyUuidListMap(globalPlayerMap);
+			chunkConnectivity = chunkConnectivity == null ? List.of() : List.copyOf(chunkConnectivity);
 			targetChunk = targetChunk == null ? Optional.empty() : targetChunk;
 			templateId = templateId == null ? Optional.empty() : templateId;
 			templateName = templateName == null ? Optional.empty() : templateName;

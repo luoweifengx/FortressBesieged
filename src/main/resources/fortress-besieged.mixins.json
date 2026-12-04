@@ -8,6 +8,7 @@
 		"NaturalSpawnerMixin",
 		"PhantomSpawnerMixin",
 		"SiegeFriendlyFireMixin",
+		"SiegeFallDamageMixin",
 		"SiegeMobSetTargetMixin",
 		"SiegeWitherSkullDropMixin",
 		"SiegeZombifiedPiglinMixin",

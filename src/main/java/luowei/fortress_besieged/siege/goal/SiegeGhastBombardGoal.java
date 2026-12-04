@@ -44,6 +44,18 @@ public class SiegeGhastBombardGoal extends Goal {
 		this.setFlags(SiegeAiHelper.moveLookFlags());
 	}
 
+	public BlockPos getDebugTarget() {
+		return targetPos;
+	}
+
+	public int getDebugChargeTime() {
+		return chargeTime;
+	}
+
+	public int getDebugLostSightTicks() {
+		return lostSightTicks;
+	}
+
 	@Override
 	public boolean requiresUpdateEveryTick() {
 		return true;
@@ -55,7 +67,17 @@ public class SiegeGhastBombardGoal extends Goal {
 			return false;
 		}
 		SiegeUnitRecord record = cluster.getUnit(ghast);
-		if (record == null || record.getMode() != SiegeUnitMode.DESTROY) {
+		if (record == null || !cluster.isSquadLeader(ghast) || record.getMode() != SiegeUnitMode.DESTROY) {
+			return false;
+		}
+		long gameTime = serverLevel.getGameTime();
+		long deadline = record.getMiningDeadlineTick();
+		if (deadline <= 0L) {
+			deadline = gameTime + SiegeTargetDecision.MINE_SESSION_TICKS;
+			record.setMiningDeadlineTick(deadline);
+		}
+		if (gameTime >= deadline) {
+			record.endTimedMiningSession();
 			return false;
 		}
 		BlockPos pos = record.getTrackedBlock();
